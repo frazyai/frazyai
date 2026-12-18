@@ -33,6 +33,53 @@ Before building the Mac app, three small trials answer the questions the app dep
   model file's size, its context length and the Mac's memory, say whether a model fits before loading it.
   **Done when:** start, stream, cancel and stop work reliably on this Mac with one small tested model, the fit check's
   answer matches what really happens for two or three model sizes, and startup time and memory use are written down
+
+  **F0a results (2026-12-18, M2 Pro, 16 GB, macOS 27.2; code in `trials/engine/`): done.**
+  - **Pinned build:** llama.cpp **b13368** = the exact commit of the stable tag **v1.2.0** (which ships no binaries),
+    `llama-b13368-bin-macos-arm64.tar.gz`, sha256 checked by `fetch.sh` against `engine.lock`. What the app must
+    bundle: `llama-server` + 9 dylibs (with symlinks 29 files, **33 MB**; the whole tarball is 44 MB). The binaries find
+    their dylibs through `@loader_path`, so the folder can sit anywhere inside the `.app`; the Metal shaders are
+    embedded. Tested from a copied folder: works
+  - **Tested model:** Qwen3-0.6B-Q8_0 (610 MiB, Apache-2.0). Also measured: Jan-v3.5-4B-Q4_K_XL (2.8 GB), already on this Mac
+  - **Reliability:** 2 × 50 rounds of start → stream → cancel after 20 tokens → check idle → a second full reply →
+    stop: **0 failures, 0 stray processes**. 2 × 10 rounds of `kill -9` of the app mid-reply: **the server was gone
+    every time**, after 31–43 ms
+  - **How the app stays clean:** a tiny guard process (`frazy-engine-guard`, 0.4 MB) starts `llama-server` and waits
+    on kqueue for the app's pid to exit (macOS has no "die with my parent" flag); then it stops the server (SIGTERM,
+    SIGKILL after 4 s). If the guard itself is `kill -9`ed the server is orphaned, so a pidfile is swept on the next
+    start (tested: the orphan is killed; the process name is checked first so a reused pid is never touched)
+  - **Cancel:** closing the connection is enough: the server logs "cancel task" and its slot is idle **14 ms
+    (median; max 21 ms)** later; the next reply works. The HTTP client is our own ~150 lines so the socket can be shut
+    from another thread even while the server is still reading a long prompt
+  - **Startup** (spawn → `/health` 200): **0.40 s** median warm for the 0.6B model (p95 0.44 s), 1.5–2.1 s for the 4B.
+    First run of freshly unpacked, unsigned binaries from a new folder: **~8 s**, once (macOS checks the new code);
+    to measure again with the signed, notarized app in F0b. First token 20 ms; clean stop 160 ms
+  - **Speed:** 0.6B: ~130–145 tok/s; 4B: ~35–38 tok/s
+  - **Security finding:** `llama-server` has no API key by default and allows CORS from every origin, so any web page
+    open in a browser could use it. The engine passes a random `--api-key` per launch and binds 127.0.0.1 only.
+    (A Unix socket via `--host /path.sock` is also supported by this build: an option for the app)
+  - **Fit check** (`fit.rs`): reads the GGUF header only; device memory = file size + KV cache (layers × context ×
+    K+V width × 2 bytes) + compute buffer (calibrated: ubatch × width × 64 B + context × 1 KiB) + 64 MiB; compared with
+    Metal's `recommendedMaxWorkingSetSize` (12,124 MiB here), keeping llama.cpp's own 1 GiB margin. It also says the
+    largest context that fits, and warns when the memory free right now is less than needed. The server runs one slot
+    (`-np 1`), so memory is predictable. Against reality (measured = process footprint + mapped weights):
+
+    | Model, context | Estimate | Measured | Verdict | What happened |
+    |---|---|---|---|---|
+    | 0.6B, 4k | 1,158 MiB | 1,165 MiB | fits | loads in 0.34 s, 144 tok/s |
+    | 0.6B, 8k | 1,610 MiB | 1,612 MiB | fits | loads, 136 tok/s |
+    | 4B, 4k | 3,584 MiB | 3,544 MiB | fits | loads in 2.1 s, 38 tok/s |
+    | 4B, 32k | 7,644 MiB | 7,580 MiB | fits | loads in 1.5 s, 35 tok/s; warned that only ~6 GB was free (0.3–0.9 GB swapped) |
+    | 4B, 61k | 11,704 MiB | 11,601 MiB | tight | loads in 4.4 s but only 12 tok/s, 2 GB pushed to swap |
+    | 4B, 98k | 16,924 MiB | 17,196 MiB | doesn't fit | still loads (17 s), but **0.7 tok/s**: unusable |
+
+    The estimate is within 2% in every case. llama.cpp's own `llama-fit-params`
+    agrees with every verdict (4B: all layers on the GPU at 32k; it would move 2 of 37 layers to the CPU at 61k and 13 at 98k).
+  - **For Step 3:** llama.cpp's `--fit` never refuses a context the app sets with `-c`: it only moves layers to the
+    CPU, which on Apple Silicon uses the same RAM and so does not help. A model that doesn't fit still "loads" and
+    crawls. **The app's own fit check must decide the context before starting** (e.g. use the largest that fits, here
+    57k for the 4B model, or the model's 32k default if smaller), and should look at the memory free right now, not
+    only the total
 - **F0b — The screens:** the same tiny chat window twice, once in **Tauri 2** and once in **SwiftUI**: a message list, an
   input box and a streamed reply from F0a's engine. Compare how it feels, app size, memory at idle, startup time, how
   the Rust core is called (Tauri commands vs UniFFI) and what carries over to the phone.
