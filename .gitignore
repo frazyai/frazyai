@@ -1,0 +1,33 @@
+# --- Privacy guard: never commit real chat data, archives or models ---
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+memory-packages/
+*.gguf
+models/
+
+# --- Rust ---
+target/
+
+# --- Web / Tauri ---
+node_modules/
+dist/
+
+# --- Swift / Xcode ---
+.build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+
+# --- Python ---
+__pycache__/
+.venv/
+
+# --- Editors / OS ---
+.DS_Store
+.idea/
+.vscode/
+*.swp
+.env
