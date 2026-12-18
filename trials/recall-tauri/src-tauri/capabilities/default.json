@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "The trial window: core APIs only; the app's own commands are allowed by default",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

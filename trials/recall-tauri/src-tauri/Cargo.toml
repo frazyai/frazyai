@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "frazy-recall-tauri"
+version = "0.0.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+default-run = "frazy-recall-tauri"
+
+[lib]
+name = "frazy_recall"
+path = "src/lib.rs"
+
+[build-dependencies]
+tauri-build = { version = "2.8.1", features = [] }
+
+[dependencies]
+# ChatRecall's core, pinned to the tag Frazy builds against (no Python: only crates/py uses PyO3).
+chatrecall-core = { git = "https://github.com/samfrazier/ChatRecall", tag = "v0.1.0-alpha.1" }
+tauri = { version = "2.13.1", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
