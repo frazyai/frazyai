@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Keep the trial away from the user's real archive.
-use chatrecall_core::database;
-use chatrecall_core::datafolder::InUse;
 use chatrecall_core::paths::DATABASE_FILENAME;
-use chatrecall_core::rusqlite::Connection;
+use chatrecall_core::Archive;
 use std::path::{Path, PathBuf};
 
 /// The made-up archive's data folder.
@@ -45,25 +43,14 @@ pub fn check(db: &Path) -> Result<PathBuf, String> {
     Ok(folder.join(db.file_name().ok_or("archive path has no file name")?))
 }
 
-pub struct Archive {
-    pub conn: Connection,
-    pub path: PathBuf,
-    _in_use: Option<InUse>,
-}
-
-/// Open (creating if needed) the sandbox archive, with CHATRECALL_HOME pointed at it as well.
+/// Open (creating if needed) the sandbox archive, with CHATRECALL_HOME pointed at it as well. The core's
+/// [`Archive`] keeps the connection and the data folder's in-use lock together.
 pub fn open() -> Result<Archive, String> {
     let home = sandbox_home();
     std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
     std::env::set_var("CHATRECALL_HOME", &home);
     let path = check(&home.join(DATABASE_FILENAME))?;
-    let (conn, in_use) =
-        database::open_archive(&path.to_string_lossy()).map_err(|e| e.to_string())?;
-    Ok(Archive {
-        conn,
-        path,
-        _in_use: in_use,
-    })
+    Archive::open(&path.to_string_lossy()).map_err(|e| e.to_string())
 }
 
 /// Delete the sandbox archive (to seed it afresh). Only ever touches the sandbox folder.

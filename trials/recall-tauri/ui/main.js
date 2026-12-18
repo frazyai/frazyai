@@ -30,7 +30,7 @@ async function openChat(id, li) {
   li.classList.add("on");
   const chat = await invoke("open_chat", { id });
   const pane = $("chat");
-  pane.replaceChildren(el("h2", "", chat.title));
+  pane.replaceChildren(el("h2", "", chat.conversation.title || "(untitled)"));
   for (const m of chat.messages) pane.appendChild(el("div", `msg ${m.role}`, m.content));
   pane.hidden = false;
 }
@@ -48,13 +48,14 @@ async function run() {
   try {
     if ($("tool").checked) {
       const t0 = performance.now();
-      const text = await invoke("recall_tool", { query });
+      const { text, found } = await invoke("recall_tool", { query });
       if (mine !== seq) return;
       $("hits").replaceChildren();
       $("panes").hidden = true;
       $("toolout").textContent = text;
       $("toolout").hidden = false;
-      $("status").textContent = `recall_search tool, ${(performance.now() - t0).toFixed(1)} ms round trip`;
+      const shown = found.kind === "messages" ? found.found.length : 0;
+      $("status").textContent = `recall_search tool: ${shown} messages shown to the model, ${(performance.now() - t0).toFixed(1)} ms round trip`;
       return;
     }
     const t0 = performance.now();
@@ -66,11 +67,12 @@ async function run() {
     list.replaceChildren();
     for (const h of r.hits) {
       const li = el("li");
-      li.appendChild(el("div", "t", h.title));
+      li.appendChild(el("div", "t", h.conversation_title || "(untitled)"));
       const s = el("div", "s");
       marked(s, `${h.role === "user" ? "You" : "Assistant"}: ${h.snippet}`);
       li.appendChild(s);
-      const when = h.when_ms ? new Date(h.when_ms).toLocaleDateString() : "";
+      const whenMs = h.created_at ?? h.chat_time;
+      const when = whenMs ? new Date(whenMs).toLocaleDateString() : "";
       li.appendChild(el("div", "m", `chat ${h.conversation_id} · ${when}`));
       li.addEventListener("click", () => openChat(h.conversation_id, li));
       list.appendChild(li);
@@ -88,5 +90,5 @@ for (const id of ["q", "any", "tool"]) {
   });
 }
 invoke("info").then((i) => {
-  $("status").textContent = `Made-up archive: ${i.chats} chats, ${i.messages} messages, schema v${i.schema}`;
+  $("status").textContent = `Made-up archive: ${i.conversations} chats, ${i.messages} messages, schema v${i.schema}`;
 });

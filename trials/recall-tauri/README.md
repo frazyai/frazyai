@@ -2,7 +2,7 @@
 # F0c trial: ChatRecall's core in a Tauri window
 
 Searches a **made-up** ChatRecall archive through `chatrecall-core`, pinned as a git dependency to
-`v0.1.0-alpha.1`. No Python is involved. The window only ever opens `$TMPDIR/frazy-f0c/home/chatrecall.db`
+`v0.1.0-alpha.2` with its `serde` feature on. No Python is involved. The window only ever opens `$TMPDIR/frazy-f0c/home/chatrecall.db`
 and refuses the real ChatRecall folder (`src-tauri/src/sandbox.rs`).
 
 ```sh
