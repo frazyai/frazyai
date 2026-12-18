@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# The llama.cpp build Frazy bundles. b13368 is the exact commit of the stable tag v1.2.0
+# (7b923e60af99239b876f33c192b736623ab573cf), which ships no binaries itself.
+LLAMA_TAG=b13368
+LLAMA_STABLE=v1.2.0
+LLAMA_ASSET=llama-b13368-bin-macos-arm64.tar.gz
+LLAMA_URL=https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-macos-arm64.tar.gz
+LLAMA_SHA256=615d610946ca893197d29d6fe4fced29db4a65aafc06c6883617902cdf8b066c
+
+# The small tested model for the trial (never committed; stored under FRAZY_MODELS).
+MODEL_FILE=Qwen3-0.6B-Q8_0.gguf
+MODEL_URL=https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf
+MODEL_SHA256=9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031

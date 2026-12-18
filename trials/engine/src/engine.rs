@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Start, stream from, cancel and stop the bundled `llama-server`.
+use crate::http::{self, Canceller, Response};
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{self, Read};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub struct EngineConfig {
+    /// The folder holding `llama-server` and its dylibs (inside the app: `Contents/Frameworks/engine` or similar).
+    pub server_dir: PathBuf,
+    /// The guard helper. `None` runs `llama-server` directly (no protection if the app crashes).
+    pub guard: Option<PathBuf>,
+    pub model: PathBuf,
+    pub ctx: u32,
+    /// Extra `llama-server` arguments, e.g. `["--fit", "off"]`.
+    pub extra_args: Vec<String>,
+    /// Where the pidfile and the server log live (the app's own runtime folder).
+    pub runtime_dir: PathBuf,
+    pub ready_timeout: Duration,
+}
+
+pub struct Engine {
+    child: Child,
+    port: u16,
+    api_key: String,
+    runtime_dir: PathBuf,
+    /// Time from spawning to `/health` answering 200.
+    pub startup: Duration,
+    stopped: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct Delta {
+    pub content: String,
+    pub reasoning: String,
+    pub finish_reason: Option<String>,
+    /// llama-server's own timings, on the last chunk (prompt and generation speed).
+    pub timings: Option<Value>,
+}
+
+pub struct ChatStream {
+    resp: Response,
+    canceller: Canceller,
+    done: bool,
+}
+
+impl ChatStream {
+    /// A handle that stops this reply from any thread; the server cancels the task at once.
+    pub fn canceller(&self) -> Canceller {
+        self.canceller.clone()
+    }
+
+    /// The next streamed piece, `None` when the reply ended (finished or cancelled).
+    pub fn next_delta(&mut self) -> Option<io::Result<Delta>> {
+        if self.done {
+            return None;
+        }
+        match self.resp.next_sse_data() {
+            Ok(None) => {
+                self.done = true;
+                None
+            }
+            Ok(Some(d)) if d == "[DONE]" => {
+                self.done = true;
+                None
+            }
+            Ok(Some(d)) => {
+                let v: Value = match serde_json::from_str(&d) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(io::Error::new(io::ErrorKind::InvalidData, e))),
+                };
+                if let Some(err) = v.get("error") {
+                    return Some(Err(io::Error::other(err.to_string())));
+                }
+                let c = &v["choices"][0];
+                Some(Ok(Delta {
+                    content: c["delta"]["content"].as_str().unwrap_or("").to_string(),
+                    reasoning: c["delta"]["reasoning_content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string(),
+                    finish_reason: c["finish_reason"].as_str().map(str::to_string),
+                    timings: v.get("timings").cloned(),
+                }))
+            }
+            // A cancelled stream ends with a reset or shutdown socket: that is the expected end.
+            Err(e) if is_closed(&e) => {
+                self.done = true;
+                None
+            }
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+
+fn is_closed(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::UnexpectedEof
+    )
+}
+
+pub const PIDFILE: &str = "llama-server.pid";
+pub const LOGFILE: &str = "llama-server.log";
+
+impl Engine {
+    pub fn start(cfg: &EngineConfig) -> io::Result<Engine> {
+        fs::create_dir_all(&cfg.runtime_dir)?;
+        sweep_stale(&cfg.runtime_dir);
+        let mut last_err = None;
+        // A free port can be taken between choosing it and the server binding it: retry a few times.
+        for _ in 0..3 {
+            match Self::try_start(cfg) {
+                Ok(e) => return Ok(e),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap())
+    }
+
+    fn try_start(cfg: &EngineConfig) -> io::Result<Engine> {
+        let port = free_port()?;
+        let api_key = random_hex(16)?;
+        let server = cfg.server_dir.join("llama-server");
+        let mut args: Vec<String> = vec![
+            "-m".into(),
+            cfg.model.to_string_lossy().into(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            port.to_string(),
+            // Without a key, any web page open in a browser could use the server (CORS allows all origins).
+            "--api-key".into(),
+            api_key.clone(),
+            "--no-webui".into(),
+            "-c".into(),
+            cfg.ctx.to_string(),
+            // One chat at a time: the whole context goes to it, and memory use is predictable.
+            "-np".into(),
+            "1".into(),
+        ];
+        args.extend(cfg.extra_args.iter().cloned());
+
+        let log = fs::File::create(cfg.runtime_dir.join(LOGFILE))?;
+        let pidfile = cfg.runtime_dir.join(PIDFILE);
+        let mut cmd = match &cfg.guard {
+            Some(guard) => {
+                let mut c = Command::new(guard);
+                c.arg("--parent")
+                    .arg(std::process::id().to_string())
+                    .arg("--pidfile")
+                    .arg(&pidfile)
+                    .arg("--")
+                    .arg(&server)
+                    .args(&args);
+                c
+            }
+            None => {
+                let mut c = Command::new(&server);
+                c.args(&args);
+                c
+            }
+        };
+        cmd.stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log);
+        let t0 = Instant::now();
+        let mut child = cmd.spawn()?;
+        if cfg.guard.is_none() {
+            fs::write(&pidfile, child.id().to_string())?;
+        }
+
+        loop {
+            if let Some(status) = child.try_wait()? {
+                let tail = log_tail(&cfg.runtime_dir, 15);
+                return Err(io::Error::other(format!(
+                    "llama-server exited during startup ({status}):\n{tail}"
+                )));
+            }
+            if t0.elapsed() > cfg.ready_timeout {
+                kill_tree(&mut child, &cfg.runtime_dir);
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "llama-server did not become ready",
+                ));
+            }
+            if let Ok((r, _)) = http::request(
+                port,
+                "GET",
+                "/health",
+                None,
+                None,
+                Some(Duration::from_secs(2)),
+            ) {
+                if r.status == 200 {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(Engine {
+            child,
+            port,
+            api_key,
+            runtime_dir: cfg.runtime_dir.clone(),
+            startup: t0.elapsed(),
+            stopped: false,
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The pid of `llama-server` itself (not the guard).
+    pub fn server_pid(&self) -> Option<i32> {
+        read_pid(&self.runtime_dir)
+    }
+
+    pub fn get(&self, path: &str) -> io::Result<(u16, String)> {
+        let (r, _) = http::request(
+            self.port,
+            "GET",
+            path,
+            Some(&self.api_key),
+            None,
+            Some(Duration::from_secs(10)),
+        )?;
+        let s = r.status;
+        Ok((s, r.text()?))
+    }
+
+    /// Start a streamed chat reply. `messages` is an OpenAI-style array.
+    pub fn chat(&self, messages: Value, max_tokens: u32, think: bool) -> io::Result<ChatStream> {
+        let body = json!({
+            "messages": messages,
+            "stream": true,
+            "max_tokens": max_tokens,
+            "chat_template_kwargs": {"enable_thinking": think},
+        })
+        .to_string();
+        let (resp, canceller) = http::request(
+            self.port,
+            "POST",
+            "/v1/chat/completions",
+            Some(&self.api_key),
+            Some(&body),
+            None,
+        )?;
+        if resp.status != 200 {
+            let s = resp.status;
+            return Err(io::Error::other(format!(
+                "chat returned {s}: {}",
+                resp.text().unwrap_or_default()
+            )));
+        }
+        Ok(ChatStream {
+            resp,
+            canceller,
+            done: false,
+        })
+    }
+
+    /// True while the server's slot is still working on a task (used to check that cancel really stops it).
+    pub fn busy(&self) -> io::Result<bool> {
+        let (_, body) = self.get("/slots")?;
+        let v: Value = serde_json::from_str(&body)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(v.as_array()
+            .map(|a| a.iter().any(|s| s["is_processing"].as_bool() == Some(true)))
+            .unwrap_or(false))
+    }
+
+    /// Stop politely (SIGTERM), then force after `grace`. Returns how long it took.
+    pub fn stop(&mut self, grace: Duration) -> io::Result<Duration> {
+        let t0 = Instant::now();
+        if self.stopped {
+            return Ok(Duration::ZERO);
+        }
+        self.stopped = true;
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        while t0.elapsed() < grace {
+            if self.child.try_wait()?.is_some() {
+                let _ = fs::remove_file(self.runtime_dir.join(PIDFILE));
+                return Ok(t0.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        kill_tree(&mut self.child, &self.runtime_dir);
+        Ok(t0.elapsed())
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.stop(Duration::from_secs(5));
+    }
+}
+
+fn kill_tree(child: &mut Child, runtime_dir: &Path) {
+    if let Some(pid) = read_pid(runtime_dir) {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_file(runtime_dir.join(PIDFILE));
+}
+
+fn read_pid(runtime_dir: &Path) -> Option<i32> {
+    fs::read_to_string(runtime_dir.join(PIDFILE))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// If an earlier run left a `llama-server` behind (e.g. the guard itself was killed), kill it.
+/// The process name is checked first so a reused pid is never touched.
+pub fn sweep_stale(runtime_dir: &Path) -> Option<i32> {
+    let pid = read_pid(runtime_dir)?;
+    let _ = fs::remove_file(runtime_dir.join(PIDFILE));
+    let out = Command::new("ps")
+        .args(["-o", "comm=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let name = String::from_utf8_lossy(&out.stdout);
+    if name.trim().ends_with("llama-server") {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        return Some(pid);
+    }
+    None
+}
+
+fn free_port() -> io::Result<u16> {
+    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
+fn random_hex(n: usize) -> io::Result<String> {
+    let mut b = vec![0u8; n];
+    fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+pub fn log_tail(runtime_dir: &Path, lines: usize) -> String {
+    let s = fs::read_to_string(runtime_dir.join(LOGFILE)).unwrap_or_default();
+    let v: Vec<&str> = s.lines().collect();
+    v[v.len().saturating_sub(lines)..].join("\n")
+}
