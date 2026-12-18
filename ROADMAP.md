@@ -262,6 +262,29 @@ switching to Remote offers to erase the device's copy, and switching to Own copy
     page open in a browser). One hub at a time; the window and the hub check each other's version and refuse a mismatch
     cleanly. **Done when:** a small test client creates a chat, streams a reply, stops it, searches and deletes, all
     through the hub
+
+    **1a results (2026-12-18): done.** Code in `crates/engine` (F0a's engine, now with a `Client` that any thread can
+    use) and `crates/hub` (`frazy-hub`, `frazy-hub-client`); see `crates/hub/README.md`.
+    - **API v1** on `hub.sock` (mode 0600, plus a check that the peer is the same user): `hello`, list / create / show /
+      delete chats, a reply streamed as Server-Sent Events (`start`, `token`, `done` or `error`), Stop, and search.
+      Every request but `hello` must carry `Frazy-Api: 1`, or it is refused (426). One hub per folder (`hub.lock`); a
+      socket file left by a crashed hub is replaced. Logs hold method, path and status only
+    - **Saving:** a new chat is a ChatRecall chat with source `frazy` (provisional until ChatRecall change 6, in 3b),
+      written through the core's `sync_conversation`; the user's message is saved before the reply starts, the
+      reply when it ends. A stopped reply keeps what was written, marked `"frazy": {"stopped": true}`; an app that
+      goes away mid-reply stops it the same way. One reply at a time; its chat can't be deleted meanwhile. Imported
+      chats take no new messages. Delete is the core's delete plus its erase of freed pages
+    - **Data folder:** `--data-folder`, `FRAZY_HOME`, else a sandbox in development builds; ChatRecall's own folders
+      are refused
+    - **HTTP:** our own small HTTP/1.1 (one request per connection, like F0a's client): no new crates. Step 4 (the
+      network, encrypted) will need a full HTTP stack; this layer is small enough to swap then
+    - **Checked:** 10 API tests with a stand-in engine (the full flow, Stop, one reply at a time, an app gone
+      mid-reply, a missing engine, version mismatch, bad requests, imported chats, one hub per folder and a private
+      socket, a leftover socket), run in CI; and a test of the `frazy-hub` program with the real engine and
+      Qwen3-0.6B: the first reply including the engine's start in **0.48 s** warm (7.5 s on the very first run), Stop
+      after 3 tokens, search, delete, SIGTERM (exits 0, engine stopped, socket gone) and `kill -9` of the hub
+      mid-reply (llama-server gone **46 ms** later, through the guard), then a new hub over the leftover socket.
+      Tried by hand with `frazy-hub-client`
   - **1b — Running in the background:** the hub is bundled inside the app and registered with macOS's own mechanism
     (SMAppService), so it shows under Login Items. With "Keep Frazy running when the window is closed" off (the default),
     the window starts the hub and the hub stops when the window closes. The engine loads on demand and unloads after 10

@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# The app's Rust crates. The trials under trials/ keep their own projects and are not part of this workspace.
+[workspace]
+members = ["crates/engine", "crates/hub"]
+resolver = "2"
+
+[workspace.package]
+license = "AGPL-3.0-only"
+version = "0.0.1"
+publish = false
+
+[workspace.dependencies]
+# ChatRecall's core: the archive, search and memory tools. Changes are made in ChatRecall and picked up by moving the tag.
+chatrecall-core = { git = "https://github.com/samfrazier/ChatRecall", tag = "v0.1.0-alpha.2", features = ["serde"] }
+libc = "0.2.191"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+
+[profile.release]
+strip = true

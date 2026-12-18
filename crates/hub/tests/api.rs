@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The hub's API end to end, through its socket, with a stand-in for `llama-server` (so this runs anywhere, with
+//! no model). The same flow against the real engine and model is in `real_engine.rs`.
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use frazy_engine::engine::Client as EngineClient;
+use frazy_hub::client::Client;
+use frazy_hub::folder;
+use frazy_hub::hub::{self, Config, EngineSource, Hub};
+use serde_json::{Value, json};
+
+const KEY: &str = "test-key";
+const WORDS: [&str; 6] = ["Cherry ", "tomatoes ", "grow ", "well ", "in ", "pots. "];
+
+/// A stand-in `llama-server`: streams `tokens` words, `delay` apart, and notes what it was sent and whether
+/// the reply was cut off.
+#[derive(Clone, Default)]
+struct Fake {
+    requests: Arc<Mutex<Vec<Value>>>,
+    cut_off: Arc<AtomicUsize>,
+}
+
+fn fake_engine(tokens: usize, delay: Duration) -> (EngineClient, Fake) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let fake = Fake::default();
+    let f = fake.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(conn) = conn else { continue };
+            let f = f.clone();
+            std::thread::spawn(move || serve_fake(conn, &f, tokens, delay));
+        }
+    });
+    (EngineClient::new(port, KEY), fake)
+}
+
+fn serve_fake(conn: std::net::TcpStream, f: &Fake, tokens: usize, delay: Duration) {
+    let mut r = BufReader::new(conn.try_clone().unwrap());
+    let (mut first, mut len, mut auth) = (String::new(), 0usize, false);
+    r.read_line(&mut first).unwrap();
+    loop {
+        let mut h = String::new();
+        r.read_line(&mut h).unwrap();
+        if h.trim().is_empty() {
+            break;
+        }
+        let lower = h.to_ascii_lowercase();
+        if let Some(v) = lower.strip_prefix("content-length:") {
+            len = v.trim().parse().unwrap();
+        }
+        auth |= lower.trim() == format!("authorization: bearer {KEY}");
+    }
+    let mut body = vec![0; len];
+    r.read_exact(&mut body).unwrap();
+    let mut w = conn;
+    if !auth {
+        let _ = w.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+        return;
+    }
+    if first.starts_with("GET /health") {
+        let _ = w.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        return;
+    }
+    f.requests
+        .lock()
+        .unwrap()
+        .push(serde_json::from_slice(&body).unwrap());
+    let _ = w.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+    );
+    for i in 0..tokens {
+        let chunk = json!({ "choices": [{ "delta": { "content": WORDS[i % WORDS.len()] } }] });
+        if w.write_all(format!("data: {chunk}\n\n").as_bytes())
+            .is_err()
+            || w.flush().is_err()
+        {
+            f.cut_off.fetch_add(1, Ordering::SeqCst);
+            return;
+        }
+        std::thread::sleep(delay);
+    }
+    let last = json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }],
+                       "timings": { "predicted_per_second": 123.0 } });
+    let _ = w.write_all(format!("data: {last}\n\ndata: [DONE]\n\n").as_bytes());
+}
+
+struct TestHub {
+    hub: Arc<Hub>,
+    client: Client,
+    dir: tempfile::TempDir,
+}
+
+impl Drop for TestHub {
+    fn drop(&mut self) {
+        self.hub.shutdown();
+    }
+}
+
+fn start(engine: EngineClient) -> TestHub {
+    let dir = tempfile::tempdir().unwrap();
+    start_in(dir, engine)
+}
+
+fn start_in(dir: tempfile::TempDir, engine: EngineClient) -> TestHub {
+    let folder = folder::prepare(Some(&dir.path().join("home")), &[]).unwrap();
+    let running = hub::bind(Config {
+        folder,
+        engine: EngineSource::Attached {
+            client: engine,
+            model_name: "stand-in".into(),
+        },
+        max_tokens: 64,
+    })
+    .unwrap();
+    let hub = running.hub();
+    let client = Client::new(hub.folder().socket());
+    std::thread::spawn(move || running.serve());
+    TestHub { hub, client, dir }
+}
+
+/// A request written by hand, for what the client never sends. Returns (status, body).
+fn raw(socket: &Path, request: &str) -> (u16, String) {
+    let mut c = UnixStream::connect(socket).unwrap();
+    c.write_all(request.as_bytes()).unwrap();
+    let mut text = String::new();
+    c.read_to_string(&mut text).unwrap();
+    let status = text.split(' ').nth(1).unwrap().parse().unwrap();
+    (
+        status,
+        text.split("\r\n\r\n").nth(1).unwrap_or("").to_string(),
+    )
+}
+
+fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+    let t = Instant::now();
+    while !ok() {
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_chat_from_start_to_deletion() {
+    let (engine, fake) = fake_engine(6, Duration::ZERO);
+    let t = start(engine);
+    let c = &t.client;
+
+    let hello = c.hello().unwrap();
+    assert_eq!(hello["service"], "frazy-hub");
+    assert_eq!(hello["api"], 1);
+    assert_eq!(hello["schema"], 7);
+
+    let chat = c.create_chat(None).unwrap();
+    let id = chat["id"].as_i64().unwrap();
+    assert_eq!(chat["source"], "frazy");
+    assert_eq!(c.chats().unwrap().as_array().unwrap().len(), 1);
+
+    let mut tokens = String::new();
+    let (event, done) = c
+        .reply(id, "Which tomatoes grow well in pots?", |e, d| {
+            if e == "token" {
+                tokens.push_str(d["text"].as_str().unwrap());
+            }
+        })
+        .unwrap();
+    assert_eq!(event, "done");
+    assert_eq!(done["stopped"], false);
+    assert_eq!(done["tokens_per_second"], 123.0);
+    assert_eq!(tokens, "Cherry tomatoes grow well in pots. ");
+
+    let shown = c.chat(id).unwrap();
+    assert_eq!(
+        shown["conversation"]["title"],
+        "Which tomatoes grow well in pots?"
+    );
+    let messages = shown["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[1]["content"], tokens);
+    assert_eq!(messages[1]["model"], "stand-in");
+    assert_eq!(messages[1]["id"], done["message_id"]);
+
+    // The next message carries the whole chat so far to the model.
+    c.reply(id, "And how often should I water them?", |_, _| {})
+        .unwrap();
+    let sent = fake.requests.lock().unwrap().last().unwrap()["messages"].clone();
+    assert_eq!(sent.as_array().unwrap().len(), 3);
+    assert_eq!(sent[2]["content"], "And how often should I water them?");
+    assert_eq!(c.chat(id).unwrap()["messages"].as_array().unwrap().len(), 4);
+
+    let hits = c.search("tomatoes", 10).unwrap();
+    assert!(!hits["hits"].as_array().unwrap().is_empty());
+    assert!(
+        hits["hits"][0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("tomatoes")
+    );
+
+    assert_eq!(c.delete(id).unwrap()["deleted"], true);
+    assert_eq!(c.chat(id).unwrap_err().status, 404);
+    assert_eq!(c.delete(id).unwrap_err().status, 404);
+    assert!(
+        c.search("tomatoes", 10).unwrap()["hits"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(c.chats().unwrap().as_array().unwrap().is_empty());
+}
+
+#[test]
+fn stopping_a_reply_keeps_what_was_written() {
+    let (engine, fake) = fake_engine(500, Duration::from_millis(10));
+    let t = start(engine);
+    let id = t.client.create_chat(Some("Long answer")).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    let client = t.client.clone();
+    let writer = std::thread::spawn(move || {
+        let mut got = 0;
+        let stopper = client.clone();
+        let r = client.reply(id, "Tell me everything about tomatoes.", |e, _| {
+            if e == "token" {
+                got += 1;
+                if got == 5 {
+                    assert_eq!(stopper.stop().unwrap()["stopped"], true);
+                }
+            }
+        });
+        (r.unwrap(), got)
+    });
+    let ((event, done), got) = writer.join().unwrap();
+    assert_eq!(event, "done");
+    assert_eq!(done["stopped"], true);
+    assert!(got < 100, "the reply went on after Stop ({got} tokens)");
+    wait_until("the stand-in to see the cut", || {
+        fake.cut_off.load(Ordering::SeqCst) == 1
+    });
+
+    let messages = t.client.chat(id).unwrap()["messages"].clone();
+    let reply = &messages[1];
+    assert_eq!(reply["metadata"]["frazy"]["stopped"], true);
+    assert!(
+        reply["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("Cherry tomatoes")
+    );
+    // Title given at creation is kept.
+    assert_eq!(
+        t.client.chat(id).unwrap()["conversation"]["title"],
+        "Long answer"
+    );
+    // Nothing is being written now: Stop says so, and a new reply can start.
+    assert_eq!(t.client.stop().unwrap()["stopped"], false);
+}
+
+#[test]
+fn one_reply_at_a_time_and_its_chat_cant_be_deleted_meanwhile() {
+    let (engine, _) = fake_engine(500, Duration::from_millis(10));
+    let t = start(engine);
+    let a = t.client.create_chat(Some("A")).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let b = t.client.create_chat(Some("B")).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let client = t.client.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        client
+            .reply(a, "Go on for a while.", |e, _| {
+                if e == "token" {
+                    let _ = tx.send(());
+                }
+            })
+            .unwrap()
+    });
+    rx.recv().unwrap();
+    assert_eq!(
+        t.client.reply(b, "Me too?", |_, _| {}).unwrap_err().status,
+        409
+    );
+    assert_eq!(t.client.delete(a).unwrap_err().status, 409);
+    assert_eq!(t.client.delete(b).unwrap()["deleted"], true); // another chat can go
+    t.client.stop().unwrap();
+    assert_eq!(writer.join().unwrap().0, "done");
+    assert_eq!(t.client.delete(a).unwrap()["deleted"], true);
+}
+
+#[test]
+fn an_app_that_goes_away_mid_reply_stops_it() {
+    let (engine, fake) = fake_engine(500, Duration::from_millis(10));
+    let t = start(engine);
+    let id = t.client.create_chat(None).unwrap()["id"].as_i64().unwrap();
+    let body = r#"{"content":"Write a long story."}"#;
+    let mut c = UnixStream::connect(t.hub.folder().socket()).unwrap();
+    write!(
+        c,
+        "POST /v1/chats/{id}/reply HTTP/1.1\r\nFrazy-Api: 1\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut r = BufReader::new(c);
+    let mut line = String::new();
+    while !line.starts_with("event: token") {
+        line.clear();
+        r.read_line(&mut line).unwrap();
+    }
+    drop(r); // the app is gone
+    wait_until("the hub to stop the reply", || {
+        fake.cut_off.load(Ordering::SeqCst) == 1 && t.client.stop().unwrap()["stopped"] == false
+    });
+    let messages = t.client.chat(id).unwrap()["messages"].clone();
+    assert_eq!(messages.as_array().unwrap().len(), 2);
+    assert_eq!(messages[1]["metadata"]["frazy"]["stopped"], true);
+}
+
+#[test]
+fn an_engine_that_isnt_there_is_an_error_event() {
+    let unused = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let t = start(EngineClient::new(unused, KEY));
+    let id = t.client.create_chat(None).unwrap()["id"].as_i64().unwrap();
+    let (event, data) = t.client.reply(id, "Hello?", |_, _| {}).unwrap();
+    assert_eq!(event, "error");
+    assert!(data["message"].as_str().unwrap().contains("engine"));
+    // The user's message is kept, and the slot is free again.
+    assert_eq!(
+        t.client.chat(id).unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(t.client.stop().unwrap()["stopped"], false);
+}
+
+#[test]
+fn the_api_version_must_match() {
+    let (engine, _) = fake_engine(1, Duration::ZERO);
+    let t = start(engine);
+    let s = t.hub.folder().socket();
+    assert_eq!(raw(&s, "GET /v1/hello HTTP/1.1\r\n\r\n").0, 200);
+    let (status, body) = raw(&s, "GET /v1/chats HTTP/1.1\r\n\r\n");
+    assert_eq!(status, 426);
+    assert!(body.contains("API v1") && body.contains("none"));
+    let (status, body) = raw(&s, "GET /v1/chats HTTP/1.1\r\nFrazy-Api: 2\r\n\r\n");
+    assert_eq!(status, 426);
+    assert!(body.contains("v2"));
+    assert_eq!(
+        raw(&s, "GET /v1/chats HTTP/1.1\r\nFrazy-Api: 1\r\n\r\n").0,
+        200
+    );
+}
+
+#[test]
+fn bad_requests_get_clear_answers() {
+    let (engine, _) = fake_engine(1, Duration::ZERO);
+    let t = start(engine);
+    let s = t.hub.folder().socket();
+    let send = |method: &str, path: &str, body: &str| {
+        raw(
+            &s,
+            &format!(
+                "{method} {path} HTTP/1.1\r\nFrazy-Api: 1\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .0
+    };
+    let id = t.client.create_chat(None).unwrap()["id"].as_i64().unwrap();
+    assert_eq!(
+        send("POST", &format!("/v1/chats/{id}/reply"), "{not json"),
+        400
+    );
+    assert_eq!(
+        send(
+            "POST",
+            &format!("/v1/chats/{id}/reply"),
+            r#"{"content":"  "}"#
+        ),
+        400
+    );
+    assert_eq!(send("POST", "/v1/chats", r#"{"title":5}"#), 400);
+    assert_eq!(send("GET", "/v1/search?q=x&limit=0", ""), 400);
+    assert_eq!(send("GET", "/v1/chats/abc", ""), 404);
+    assert_eq!(send("GET", "/v1/nothing", ""), 404);
+    assert_eq!(send("PUT", "/v1/chats", ""), 405);
+    assert_eq!(send("GET", &format!("/v1/chats/{id}/reply"), ""), 405);
+    assert_eq!(raw(&s, "BROKEN\r\n\r\n").0, 400);
+}
+
+#[test]
+fn imported_chats_take_no_new_messages() {
+    let (engine, _) = fake_engine(1, Duration::ZERO);
+    let t = start(engine);
+    // Another ChatRecall process (the CLI importing from Jan, say) writes into the same archive.
+    let other =
+        chatrecall_core::Archive::open(&t.hub.folder().archive().to_string_lossy()).unwrap();
+    let conv = chatrecall_core::models::ConversationIn {
+        source: "jan".into(),
+        source_id: "imported-1".into(),
+        title: Some("From Jan".into()),
+        model: None,
+        system_prompt: None,
+        created_at: Some(1),
+        updated_at: Some(1),
+        metadata: chatrecall_core::json::Json::empty_object(),
+    };
+    let id = chatrecall_core::archive::sync_conversation(&other, &conv, &[], 1)
+        .unwrap()
+        .conversation_id;
+    let err = t.client.reply(id, "Hi", |_, _| {}).unwrap_err();
+    assert_eq!(err.status, 409);
+    assert!(err.message.contains("imported"));
+    assert_eq!(
+        t.client.chat(id).unwrap()["conversation"]["title"],
+        "From Jan"
+    );
+}
+
+#[test]
+fn one_hub_per_folder_and_the_socket_is_private() {
+    let (engine, _) = fake_engine(1, Duration::ZERO);
+    let t = start(engine.clone());
+    let socket = t.hub.folder().socket();
+    let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let again = hub::bind(Config {
+        folder: t.hub.folder().clone(),
+        engine: EngineSource::Attached {
+            client: engine,
+            model_name: "x".into(),
+        },
+        max_tokens: 1,
+    });
+    assert!(again.err().unwrap().contains("another hub"));
+    // The first one still answers.
+    assert!(t.client.hello().is_ok());
+    t.hub.shutdown();
+    assert!(!socket.exists(), "shutdown removes the socket");
+    assert!(
+        t.dir.path().join("home").join("chatrecall.db").exists(),
+        "the archive stays"
+    );
+}
+
+#[test]
+fn a_hub_left_behind_doesnt_block_the_next_one() {
+    let (engine, _) = fake_engine(1, Duration::ZERO);
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let folder = folder::prepare(Some(&home), &[]).unwrap();
+    // A socket file from a hub that crashed, with no lock held.
+    std::fs::write(folder.socket(), b"").unwrap();
+    let t = start_in(dir, engine);
+    assert!(t.client.hello().is_ok());
+}

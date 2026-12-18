@@ -1,0 +1,36 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+# frazy-hub
+
+The app's backend ([ROADMAP → Step 1](../../ROADMAP.md)). One process owns the archive (through ChatRecall's core)
+and the model engine (`crates/engine`, the bundled `llama-server`), and answers the app on a socket file that only
+the user's account can open. The Mac window will be its client; so will the phone, in Step 4.
+
+```sh
+trials/engine/stage.sh                      # once: the pinned llama-server + frazy-engine-guard
+trials/engine/fetch.sh                      # once: the test model (Qwen3-0.6B)
+cargo build --release
+target/release/frazy-hub --engine-dir trials/engine/vendor/stage/engine \
+  --model ~/.cache/frazy-trials/models/Qwen3-0.6B-Q8_0.gguf &
+target/release/frazy-hub-client hello
+target/release/frazy-hub-client new
+target/release/frazy-hub-client send 1 "Name two herbs that grow on a windowsill."
+target/release/frazy-hub-client search herbs
+target/release/frazy-hub-client delete 1
+kill %1                                     # SIGTERM: stops the engine, removes the socket
+```
+
+**Where the data goes:** `--data-folder`, else `FRAZY_HOME`, else a sandbox (`$TMPDIR/frazy-dev/home`) in a
+development build, `~/Library/Application Support/Frazy` in a release build. ChatRecall's own data folder (its
+default one and the one its settings file names) is always refused. The folder holds `chatrecall.db`, `hub.sock`
+(mode 0600), `hub.lock` (one hub per folder) and `run/` (the engine's pidfile and log).
+
+**API v1** is listed at the top of `src/hub.rs`. Every request but `GET /v1/hello` carries `Frazy-Api: 1`; a
+different version is refused (426) so an app and a hub of different versions never half-work together. Replies
+stream as Server-Sent Events. Only the user's own processes are answered (the socket's mode, plus a peer check).
+Logs hold the method, path and status only, never a search or chat text.
+
+**Tests:** `cargo test` runs the API end to end with a stand-in engine. With the real engine and model:
+
+```sh
+cargo test -p frazy-hub --test real_engine -- --ignored
+```
