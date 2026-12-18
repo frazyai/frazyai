@@ -1,0 +1,20 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+:root { color-scheme: light dark; font: 14px/1.45 -apple-system, system-ui, sans-serif; }
+body { margin: 0; height: 100vh; display: flex; flex-direction: column; }
+header { display: flex; gap: 12px; align-items: center; padding: 10px 14px; border-bottom: 1px solid #8883; }
+header input[type=search] { flex: 1; font: inherit; padding: 6px 10px; border-radius: 8px; border: 1px solid #8885; background: transparent; }
+label { font-size: 12px; white-space: nowrap; }
+#status { font-size: 12px; opacity: .65; padding: 6px 14px; }
+#panes { flex: 1; display: flex; min-height: 0; }
+#hits { list-style: none; margin: 0; padding: 0 8px; overflow-y: auto; flex: 1; }
+#hits li { padding: 8px 10px; border-radius: 8px; cursor: pointer; }
+#hits li:hover, #hits li.on { background: #8882; }
+#hits .t { font-weight: 600; }
+#hits .m { font-size: 11px; opacity: .6; }
+mark { background: #ffd60a66; color: inherit; border-radius: 3px; padding: 0 1px; }
+#chat { flex: 1.2; overflow-y: auto; padding: 4px 14px 14px; border-left: 1px solid #8883; }
+#chat h2 { font-size: 15px; }
+#chat .msg { white-space: pre-wrap; margin: 8px 0; padding: 8px 10px; border-radius: 10px; background: #8881; }
+#chat .user { background: #0a84ff22; }
+#toolout { flex: 1; margin: 0; padding: 12px 14px; overflow: auto; white-space: pre-wrap; font: 12px/1.5 ui-monospace, monospace; }
+[hidden] { display: none !important; }

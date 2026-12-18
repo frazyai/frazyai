@@ -18,6 +18,7 @@ history (Phases 0–6, the port to Rust, sync-ready storage) stays in
 | What lives where | **Here:** the screens, the bundled llama.cpp engine and model manager, the hub service (ChatRecall's Phase 6 Steps D and F), pairing and sync between devices, and the phone apps. **In ChatRecall:** the Rust memory core, the memory tool definitions, sync-ready storage (device IDs, change log, deletion records), the data folder and `move`, the CLI, the MCP server and the importers |
 | Core dependency | **ChatRecall's core (`chatrecall-core`) as a tagged git dependency**, starting at `v0.1.0-alpha.1` (the Rust port plus schema v7). Changes to the core are made in ChatRecall and picked up here by moving the tag |
 | Model engine | **llama.cpp, built into the app; no other engine** (decided 2026-12-16). The app ships llama.cpp's `llama-server`, starts and stops it itself, and talks to it only through its OpenAI-style chat API. **Later: bring your own model** (any GGUF from disk or Hugging Face) |
+| Screens | **Tauri 2** (decided 2026-12-18, after F0b): web-tech screens around the Rust core, one set for Mac, iPhone, Android and the hub's Remote mode in a browser. The Rust core is called through Tauri commands. SwiftUI was close (better feel, less memory and idle CPU) but Apple only |
 | Platforms | **macOS first** (the hub), the phone next; Windows and Linux later |
 | Audience | **Others too**, not only the owner (decided 2026-12-17): signed and notarized builds, updates, a privacy policy, setup that picks a model the Mac can handle, and a small beta before a public release |
 | License | **AGPL-3.0-only**, with the same contributor license agreement as ChatRecall ([CLA.md](CLA.md)). Every source file carries an SPDX tag, checked in CI (`scripts/check-license.sh`). Names and logos are protected by trademark, not by the license |
@@ -150,6 +151,41 @@ Before building the Mac app, three small trials answer the questions the app dep
   **Done when:** the window searches a made-up archive through the pinned core, with no Python involved, and anything
   the core needs to expose for the app (a missing public function, a binding) is listed as a ChatRecall change
 
+  **F0c results (2026-12-18; code in `trials/recall-tauri/`): done.**
+  - A Tauri 2 window (the screens chosen after F0b) with a search box, results with the matched words highlighted, the
+    chat opened on a click, and a switch to show the same query **as the model sees it** through the `recall_search`
+    tool. Tried by hand; `f0c` (a small CLI on the same code) seeds, searches, benchmarks and checks the guard
+  - **The pinned core:** `chatrecall-core = { git = "https://github.com/samfrazier/ChatRecall", tag = "v0.1.0-alpha.1" }`,
+    locked in `Cargo.lock` at commit `4d0c1a4` (the tag object is `8f54ee1`). It builds as a plain dependency of a
+    Tauri app with no changes; schema v7 is created on first open
+  - **No Python involved:** `cargo tree` has no PyO3 or Python crate (only ChatRecall's separate `crates/py` uses it),
+    and there is **one SQLite** in the app (`libsqlite3-sys` 0.41, bundled via the core's `rusqlite`). That matters: the
+    core warns that a second SQLite copy in one process releases the other's file locks, so the app must never add
+    another SQLite (e.g. `tauri-plugin-sql`)
+  - **Sandbox only:** the trial opens only `$TMPDIR/frazy-f0c/home/chatrecall.db` (with `CHATRECALL_HOME` pointed there
+    too) and refuses `~/Library/Application Support/ChatRecall` and anything outside the sandbox (tested with
+    `f0c guard`). The archive holds 24 hand-written made-up chats and 2,000 generated filler chats (12,052 messages,
+    9.3 MB), written through the core's own `archive::sync_conversation` in 1.0 s
+  - **Speed** (median of 50, release build): 40–110 µs for a specific query (0–2 hits), 2.4–3.4 ms for a word found in
+    thousands of filler messages (30 hits); the `recall_search` tool's full answer in 0.2–5 ms. A round trip from the
+    page through a Tauri command and back: 2–12 ms. The app's binary is 8.4 MB (the core with SQLite adds ~3.5 MB)
+
+  **ChatRecall changes the app needs** (to be made in ChatRecall and picked up by moving the tag):
+  1. **Serializable types:** `SearchHit`, `StoredConversation`, `StoredMessage`, `Stats` and the others have no
+     `serde` support, so the app copies each into its own struct field by field. An optional `serde` feature on
+     `chatrecall-core` would let them go straight to the screens (`Json` would need to serialize too)
+  2. **One archive handle:** `database::open_archive` returns `(Connection, Option<InUse>)`, and the caller must keep
+     both alive together. A small `Archive` type owning both (and refusing a folder that has moved, as now) would make
+     that impossible to get wrong; the app wraps it in a `Mutex` because `Connection` is not `Sync`
+  3. **Crate version:** the tag is `v0.1.0-alpha.1` but the crate still says `0.0.1` (`cargo tree` shows
+     `chatrecall-core v0.0.1`); bump `workspace.package.version` with the next tag
+  4. **The tools' clock:** `tools::Context::new` leaves `now_ms` at 0, and the caller must remember to set it (it decides
+     which "question being asked right now" is skipped). A constructor that takes the time would remove the trap
+  5. **Structured tool results:** `tools::run` returns only the text for the model. For the app to show what the
+     model looked up (an "it remembered this" line under a reply), a variant that also returns the hits would help
+  6. Not needed yet, for Step 3: an `app` source for chats the app writes itself (today `sync_conversation` takes any
+     source string; the source name and its rules belong in ChatRecall's docs)
+
 ## The app
 **The idea:** a memory-first chat app of our own, with ChatRecall's core inside it, running local models through its own
 model engine, on the Mac first and then the phone. It is not a fork of Jan: a fork would mean rewriting the memory layer
@@ -208,7 +244,7 @@ switching to Remote offers to erase the device's copy, and switching to Own copy
   copied to a second machine carries the same device ID, which pairing (Step 4) must catch; and the conflict rule and
   log cleanup are Step 5. The "sensitive" marker for defender facts waits for the defender's design
 - **F0 — Trial:** see [F0](#f0--trial) above. Settles the screens question before Step 3
-- **Step 3 — The Mac app:** screens built with Tauri 2 (proposed: web-tech screens around the Rust core, which also run on
+- **Step 3 — The Mac app:** screens built with Tauri 2 (decided after F0b: web-tech screens around the Rust core, which also run on
   phones and can be served to a phone's browser for Remote mode), chat window, the bundled llama.cpp engine (started and stopped by the app), a small model manager
   (a short list of tested models, downloads from Hugging Face only when the user asks, a check that a model fits in
   memory), recall built in, chats saved into the archive, and the one-time import of Jan and LM Studio history. The app
@@ -258,8 +294,7 @@ enterprise tooling so far.
 ### Open questions (Step 0)
 - ~~Model engine~~ — decided 2026-12-16: llama.cpp built in, no other engine (see Decisions)
 - ~~Core language~~ — decided 2026-12-16: Rust, ported first (see Decisions)
-- **Screens:** Tauri 2 (proposed; web-tech screens on Mac, iPhone and Android around the Rust core) or native SwiftUI on Apple
-  devices (calls the Rust core through UniFFI; best feel, Apple only)
+- ~~Screens~~ — decided 2026-12-18 after F0b: **Tauri 2** (see Decisions and F0b)
 - **Phone platform first:** iPhone, Android, or the web page
 - **What the agent does:** memory-first chat only (recall and saving), or later also actions (files, reminders, web)? On
   2026-12-12 the answer was "neither for now"; this plan assumes memory-first chat only

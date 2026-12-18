@@ -1,0 +1,14 @@
+{
+  "name": "frazy-recall-tauri-trial",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "scripts": {
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0"
+  }
+}

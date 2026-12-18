@@ -1,0 +1,23 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Frazy — search the archive</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <input id="q" type="search" placeholder="Search your chats" autofocus>
+    <label><input id="any" type="checkbox"> any word</label>
+    <label><input id="tool" type="checkbox"> as the model sees it</label>
+  </header>
+  <div id="status"></div>
+  <div id="panes">
+    <ul id="hits"></ul>
+    <section id="chat" hidden></section>
+  </div>
+  <pre id="toolout" hidden></pre>
+  <script src="main.js"></script>
+</body>
+</html>
