@@ -16,37 +16,50 @@ fn main() -> Result<(), String> {
             let ar = sandbox::open()?;
             let t = Instant::now();
             let n: usize = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(2000);
-            let (chats, msgs) = seed::seed(&ar.conn, n)?;
-            let i = api::info(&ar.conn, &ar.path.to_string_lossy())?;
+            let (chats, msgs) = seed::seed(&ar, n)?;
+            let i = api::info(&ar)?;
             println!(
                 "seeded {chats} chats / {msgs} messages in {:.1}s into {} (schema v{})",
                 t.elapsed().as_secs_f64(),
                 i.path,
                 i.schema
             );
-            let size = std::fs::metadata(&ar.path).map(|m| m.len()).unwrap_or(0);
+            let size = std::fs::metadata(ar.path()).map(|m| m.len()).unwrap_or(0);
             println!("archive file: {:.1} MB (plus WAL)", size as f64 / 1e6);
         }
         Some("search") => {
             let ar = sandbox::open()?;
-            let r = api::search(&ar.conn, a.get(2).ok_or("query?")?, false, 10)?;
+            let r = api::search(&ar, a.get(2).ok_or("query?")?, false, 10)?;
             println!("{} hits in {} µs", r.hits.len(), r.micros);
             for h in r.hits {
                 let s = h
                     .snippet
                     .replace(api::MARK_START, "[")
                     .replace(api::MARK_END, "]");
-                println!("  #{} {:<38} {:<9} {s}", h.conversation_id, h.title, h.role);
+                println!(
+                    "  #{} {:<38} {:<9} {s}",
+                    h.conversation_id,
+                    h.conversation_title.as_deref().unwrap_or("(untitled)"),
+                    h.role
+                );
             }
         }
         Some("tool") => {
             let ar = sandbox::open()?;
-            println!("{}", api::recall_tool(&ar.conn, a.get(2).ok_or("query?")?)?);
+            let d = api::recall_tool(&ar, a.get(2).ok_or("query?")?)?;
+            println!("{}", d.text);
+            println!(
+                "--- found: {}",
+                serde_json::to_string(&d.found).map_err(|e| e.to_string())?
+            );
         }
         Some("bench") => {
             let ar = sandbox::open()?;
-            let i = api::info(&ar.conn, "")?;
-            println!("archive: {} chats, {} messages", i.chats, i.messages);
+            let i = api::info(&ar)?;
+            println!(
+                "archive: {} chats, {} messages",
+                i.stats.conversations, i.stats.messages
+            );
             for q in [
                 "sourdough starter",
                 "danube bike",
@@ -57,12 +70,12 @@ fn main() -> Result<(), String> {
                 "xylophone",
             ] {
                 let mut v: Vec<u128> = (0..50)
-                    .map(|_| api::search(&ar.conn, q, false, 30).unwrap().micros)
+                    .map(|_| api::search(&ar, q, false, 30).unwrap().micros)
                     .collect();
                 v.sort();
-                let hits = api::search(&ar.conn, q, false, 30)?.hits.len();
+                let hits = api::search(&ar, q, false, 30)?.hits.len();
                 let t = Instant::now();
-                let tool = api::recall_tool(&ar.conn, q).unwrap_or_default();
+                let tool = api::recall_tool(&ar, q).map(|d| d.text).unwrap_or_default();
                 let tool_us = t.elapsed().as_micros();
                 println!("{q:<24} {hits:>2} hits  search median {:>6} µs  max {:>6} µs   recall tool {:>6} µs ({} chars)", v[25], v[49], tool_us, tool.len());
             }
