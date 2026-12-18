@@ -19,6 +19,13 @@ history (Phases 0–6, the port to Rust, sync-ready storage) stays in
 | Core dependency | **ChatRecall's core (`chatrecall-core`) as a tagged git dependency**, started at `v0.1.0-alpha.1` (the Rust port plus schema v7); **now `v0.1.0-alpha.2`** with its optional `serde` feature on (2026-12-18). Changes to the core are made in ChatRecall and picked up here by moving the tag |
 | Model engine | **llama.cpp, built into the app; no other engine** (decided 2026-12-16). The app ships llama.cpp's `llama-server`, starts and stops it itself, and talks to it only through its OpenAI-style chat API. **Later: bring your own model** (any GGUF from disk or Hugging Face) |
 | Screens | **Tauri 2** (decided 2026-12-18, after F0b): web-tech screens around the Rust core, one set for Mac, iPhone, Android and the hub's Remote mode in a browser. The Rust core is called through Tauri commands. SwiftUI was close (better feel, less memory and idle CPU) but Apple only |
+| Screens code | **Svelte with TypeScript, built with Vite** (decided 2026-12-18), inside Tauri 2. The app outgrows F0's plain JS, and Svelte is light |
+| The hub | **The app's backend, built first** (decided 2026-12-18). One process, `frazy-hub`, owns the archive and the engine; the Mac window is its client from the start, through the same interface the phone (Step 4) and a phone's browser will use. Locally it answers only on a socket file that only the user's account can open, never on a network port until Step 4 |
+| Running in the background | **Off by default** until a device is paired (decided 2026-12-18): with no phone, nothing needs the hub while the window is closed. A setting, "Keep Frazy running when the window is closed", turns it on (a macOS Login Item) |
+| Engine memory | **The engine unloads after 10 idle minutes** (decided 2026-12-18), a setting. Reloading takes ~0.4 s for a 0.6B model and ~2 s for a 4B one |
+| Data folder | **The app's own folder, `~/Library/Application Support/Frazy`** (decided 2026-12-18). On first run the app offers to move an existing ChatRecall archive there with the core's `move` (which keeps the device ID and the change log). Development builds always use a sandbox folder, never the real archive |
+| Incognito in the app | **Like a private browser window: an incognito chat is never written to the archive** (decided 2026-12-18). Chats imported with ChatRecall's incognito marker keep ChatRecall's behaviour (saved, but left out of recall) |
+| Jan and LM Studio import | **Ported to Rust in ChatRecall as part of Step 3** (decided 2026-12-18), behind the existing Python tests as in R1–R8, so the app can import with no Python |
 | Platforms | **macOS first** (the hub), the phone next; Windows and Linux later |
 | Audience | **Others too**, not only the owner (decided 2026-12-17): signed and notarized builds, updates, a privacy policy, setup that picks a model the Mac can handle, and a small beta before a public release |
 | License | **AGPL-3.0-only**, with the same contributor license agreement as ChatRecall ([CLA.md](CLA.md)). Every source file carries an SPDX tag, checked in CI (`scripts/check-license.sh`). Names and logos are protected by trademark, not by the license |
@@ -244,18 +251,52 @@ switching to Remote offers to erase the device's copy, and switching to Own copy
 ### Steps
 - **Step 0 — Decide:** the open questions below
 - **Port — the core to Rust:** done in ChatRecall (R0–R8, 2026-12-18)
-- **Step 1 — Finish Phase 6 for the hub, in Rust:** Step E (data folder and `move`) done in ChatRecall (2026-12-18); Step D (the hub service, macOS) and Step F (the hub check) are built here, with Remote mode
+- **Order (decided 2026-12-18): Step 1 (the hub) before Step 3 (the Mac app)**, so the window is the hub's client from the
+  start. Phase 6 Step E (data folder and `move`) and Step 2 are done in ChatRecall
+- **Step 1 — The hub** (ChatRecall's Phase 6 Steps D and F, re-scoped: the always-on service no longer saves Jan or LM
+  Studio chats; it is the app's backend). Planned 2026-12-18:
+  - **1a — The hub process and its local connection:** a Rust program, `frazy-hub`, holding the archive through the
+    core's `Archive` and running the engine through F0a's guard (the engine code from `trials/engine` becomes its own
+    crate here). It answers HTTP, with streamed replies, on a socket file
+    in the data folder that only the user's account can open (F0a found a local network port is reachable by any web
+    page open in a browser). One hub at a time; the window and the hub check each other's version and refuse a mismatch
+    cleanly. **Done when:** a small test client creates a chat, streams a reply, stops it, searches and deletes, all
+    through the hub
+  - **1b — Running in the background:** the hub is bundled inside the app and registered with macOS's own mechanism
+    (SMAppService), so it shows under Login Items. With "Keep Frazy running when the window is closed" off (the default),
+    the window starts the hub and the hub stops when the window closes. The engine loads on demand and unloads after 10
+    idle minutes
+  - **1c — Staying safe and clean:** macOS restarts the hub after a crash; it stops cleanly at log-out; an app update
+    replaces the old hub; the window reconnects if the hub restarts; logs never hold chat text. ChatRecall's CLI and MCP
+    server can still open the same archive (the core's locks handle it)
+  - **1d — The hub check** (Phase 6 Step F): runs with the window closed, survives a log-out and a restart, saves
+    nothing twice, the engine really unloads when idle, no stray processes; idle CPU and memory measured
+  - **Left for Step 4:** pairing, the network listener with encryption, and serving the screens to a phone
 - **Step 2 — Sync-ready storage:** schema change for device IDs, the change log and deletion records, on the current archive.
   No syncing yet. Useful on its own: the log makes "what changed since…" cheap.
   **Done in ChatRecall (2026-12-18), schema v7**, in the core this app pins. Two things carried here: a backup
   copied to a second machine carries the same device ID, which pairing (Step 4) must catch; and the conflict rule and
   log cleanup are Step 5. The "sensitive" marker for defender facts waits for the defender's design
 - **F0 — Trial:** see [F0](#f0--trial) above. Settles the screens question before Step 3
-- **Step 3 — The Mac app:** screens built with Tauri 2 (decided after F0b: web-tech screens around the Rust core, which also run on
-  phones and can be served to a phone's browser for Remote mode), chat window, the bundled llama.cpp engine (started and stopped by the app), a small model manager
-  (a short list of tested models, downloads from Hugging Face only when the user asks, a check that a model fits in
-  memory), recall built in, chats saved into the archive, and the one-time import of Jan and LM Studio history. The app
-  talks to the engine only through its OpenAI-style chat API, so engine updates stay contained.
+- **Step 3 — The Mac app:** Tauri 2 screens (Svelte + TypeScript), the hub's client. Planned 2026-12-18:
+  - **3a — App skeleton:** an `app/` project (the trials stay throwaway) with the hub and the engine bundled: both in
+    `Contents/Helpers` (so signing works later), the engine with a random API key on 127.0.0.1 only. **Done when:** the app opens, starts the hub and engine, and quitting or a crash leaves no stray process
+  - **3b — Chat, saved into the archive:** streamed replies, Stop, a chat list, new chat, rename, delete (the core's real
+    erase), and incognito chats that are never written. Messages are saved through the core as the app's own source,
+    which needs ChatRecall change 6 (the source name, and how the recall tools' app filter and descriptions name it).
+    **Done when:** chats survive a restart, and a deleted one leaves nothing behind
+  - **3c — Recall built in:** the model gets the core's tool definitions through llama-server's tool calling; the opt-in
+    tools (save, export) ask for approval in the app; under a reply, an "it remembered this" line from `run_detailed`; the
+    app's instructions tell small models to look things up. First check: which candidate models make reliable tool calls
+    through llama-server. **Done when:** a new chat recalls an earlier one and shows where the answer came from
+  - **3d — Model manager:** a short list of tested models (chosen by recall tests on a few candidates), downloads from
+    Hugging Face only when the user asks, checked against their checksums; F0a's fit check decides the context before
+    loading (a model that doesn't fit still "loads" and crawls); deleting a model
+  - **3e — One-time import of Jan and LM Studio:** the importers ported to Rust in ChatRecall, behind the existing Python
+    tests; the app imports through them
+  - **3f — The Step 3 check:** the done-when below, on a sandbox copy of the real archive, with the internet off
+  - **Not in Step 3:** signing, notarization and updates (their own step before the beta)
+
   **Done when:** a new chat in the app can recall an earlier one, including an imported one; deleting a chat in the app
   really erases it; incognito chats aren't saved; it works with the internet off
 - **Step 4 — Remote mode:** pairing, and the phone (or another computer) using the hub over the home network or a private link
