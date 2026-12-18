@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "frazy-engine"
+description = "Runs the bundled llama-server: start, stream, cancel, stop, never a stray process; and the memory-fit check"
+edition = "2021"
+license.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+serde_json.workspace = true

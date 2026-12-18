@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "frazy-hub"
+description = "The app's backend: owns the archive and the model engine, answers on a socket only the user can open"
+edition = "2024"
+license.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+chatrecall-core.workspace = true
+frazy-engine = { path = "../engine" }
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
