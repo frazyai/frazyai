@@ -84,6 +84,67 @@ Before building the Mac app, three small trials answer the questions the app dep
   input box and a streamed reply from F0a's engine. Compare how it feels, app size, memory at idle, startup time, how
   the Rust core is called (Tauri commands vs UniFFI) and what carries over to the phone.
   **Done when:** both windows work and the comparison is written down, so the open "Screens" question can be decided
+
+  **F0b results (2026-12-18, same Mac; code in `trials/screens-tauri/` and `trials/screens-swiftui/`): done.**
+  Both windows have a message list, an input box, a streamed reply, Stop, and the conversation kept between messages. Both
+  use the same Rust session (`trials/engine/src/session.rs`) and the same bundled engine folder (`stage.sh`, 33 MB), so
+  only the screens and the bridge differ. Both tried by hand (send, stream, Stop mid-reply, a follow-up, Quit) and
+  measured by `trials/f0b-measure.py` (5 warm launches each through `open`, with a prompt sent automatically):
+
+  | | Tauri 2 (2.13.1) | SwiftUI (UniFFI 0.33) |
+  |---|---|---|
+  | App size (with the 33 MB engine) | 38.3 MB | 34 MB |
+  | App size without the engine | 4.9 MB | 0.8 MB |
+  | Window shown after launch (warm, median) | 0.36 s | 0.28 s |
+  | Engine ready after launch (warm) | 0.71 s (started once the page loads) | 0.53 s (started at launch) |
+  | First launch of a fresh build: window / engine | 0.9 s / 8.3 s | 0.2 s / 6.9 s |
+  | Send → first token on screen | 20 ms | 19 ms |
+  | CPU of the screens while streaming ~140 tok/s | 6.6% (app + 3 WebKit processes) | 7.3% (with updates grouped every 30 ms; 29% without) |
+  | CPU at idle | ~4–5% (spread over the app and WebKit's GPU and page processes, most likely the blinking cursor) | 0% |
+  | Memory of the screens at idle | 81 MiB (app 29 + WebKit helpers 52) | 34 MiB |
+  | Memory of `llama-server` (0.6B model, 4k context) | 528 MiB | 529 MiB |
+  | Stray processes after Quit / SIGTERM | 0 | 0 |
+  | Bridge and window code | 86 lines Rust + 107 lines HTML/CSS/JS | 93 lines Rust + 205 lines Swift, plus 1,924 generated binding lines |
+  | Crates / first clean build | 379 crates, 1 min 22 s | 88 crates, 2 min (with LTO) |
+
+  How the Rust core is called:
+  - **Tauri:** `#[tauri::command]` functions called from JS with `invoke`; the streamed reply comes through a typed
+    `Channel` as JSON. No generated code, and the calls are checked only at run time (a misspelled argument is a JS error)
+  - **SwiftUI:** `#[uniffi::export]` on a Rust object, a callback trait that Swift implements, and generated Swift
+    bindings. The calls are typed on both sides, and a change on the Rust side shows up as a Swift compile error.
+    Two traps were met and fixed: a SwiftUI `Text` re-laid out on every token costs 3–4× the CPU until updates are
+    grouped (about 30 ms); and the Swift listener must be held strongly until the last update lands, or the end of the
+    reply is lost (the Stop button stayed)
+
+  How it feels (Claude's impression; the user's own try decides): the SwiftUI window is a real Mac window out of the box,
+  with the system text field, scrolling, text selection, focus ring, Dark Mode and accessibility. The Tauri window is a
+  web page in a window: it works, streams smoothly and needed only 13 lines of CSS, but making it feel native (menus,
+  shortcuts, text fields, scroll behaviour) is work done by hand, page by page.
+
+  What carries over to the phone and to Remote mode:
+  - **Tauri 2:** the same HTML/JS screens and the same Rust commands build for iPhone and Android, and the hub can serve
+    the very same page to a phone's browser for Remote mode, with no app installed. One set of screens everywhere
+  - **SwiftUI:** most of the SwiftUI code runs on iPhone and iPad; UniFFI also generates Kotlin, but Android would need its
+    own screens (Compose), and Remote mode in a browser would need a separate web page
+  - **Both:** iOS does not let an app start another process, so on the phone llama.cpp must run inside the app as a
+    library (the release ships an xcframework, 81 MB zipped), not as `llama-server`. This is the same work whichever
+    screens are chosen; keeping the engine behind one Rust interface (as `session.rs` does) contains it
+
+  Found on the way, for Step 3:
+  - **Fixed in the guard:** an app that starts the engine from a thread that blocks signals (the SwiftUI app's GCD
+    worker) passed that blocked mask on to `llama-server`, which then ignored SIGTERM and was killed only after the
+    4 s grace period. The guard now clears the mask and resets SIGTERM/SIGINT before starting the server; after the
+    fix the server is gone 81 ms after the app, cleanly. F0a's soak and crash tests pass again with it
+  - Both apps put the engine in `Contents/Resources/engine`. For signing and notarization, executables belong in
+    `Contents/MacOS` or `Contents/Helpers` (Tauri's `externalBin` does this); this Mac has only an Apple Development
+    identity, so both trials are ad-hoc signed and the first-launch numbers are without notarization
+  - Start the engine at app launch, not when the page or window is ready (Tauri lost ~0.2 s here)
+
+  **For the "Screens" decision:** on what was measured, the two are close, and the model dominates: the 47 MiB the
+  WebKit helpers cost is small next to the 0.5–8 GB the engine uses. SwiftUI wins on feel, idle CPU, memory and
+  type-checked calls; Tauri 2 wins on reach: one set of screens for Mac, iPhone, Android and the hub's Remote mode in a
+  browser, which the roadmap needs (Step 4) and which leaves the open "Phone platform first" question open. Claude's
+  lean is **Tauri 2** because of that reach, unless the native feel matters more than Android and the browser.
 - **F0c — The core from outside Python:** one window (in whichever screens technology leads after F0b) that calls
   ChatRecall's search on a sandbox archive through the git dependency pinned to `v0.1.0-alpha.1`, and shows the results.
   **Done when:** the window searches a made-up archive through the pinned core, with no Python involved, and anything

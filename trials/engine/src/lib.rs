@@ -8,4 +8,6 @@ pub mod engine;
 pub mod fit;
 pub mod gguf;
 pub mod http;
+pub mod marks;
 pub mod metal;
+pub mod session;

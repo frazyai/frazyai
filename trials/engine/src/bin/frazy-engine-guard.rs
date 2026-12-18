@@ -44,12 +44,28 @@ fn main() -> ExitCode {
     };
 
     unsafe {
+        // A blocked-signal mask is inherited across exec. Apps often start us from a thread that
+        // blocks signals (a GCD worker in the SwiftUI app did), which left llama-server deaf to SIGTERM.
+        let mut empty: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut empty);
+        libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
         // Receive SIGTERM/SIGINT through kqueue instead of dying from them.
         libc::signal(libc::SIGTERM, libc::SIG_IGN);
         libc::signal(libc::SIGINT, libc::SIG_IGN);
     }
 
-    let mut child = match Command::new(server).args(server_args).spawn() {
+    let mut cmd = Command::new(server);
+    cmd.args(server_args);
+    // "Ignored" is inherited across exec too: give the server default SIGTERM/SIGINT handling back.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("frazy-engine-guard: cannot start {server}: {e}");
