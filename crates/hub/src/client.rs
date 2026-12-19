@@ -138,6 +138,36 @@ impl Client {
         self.json("POST", "/v1/reply/stop", None)
     }
 
+    pub fn settings(&self) -> Result<Value> {
+        self.json("GET", "/v1/settings", None)
+    }
+
+    /// Change the settings named in `changes`; returns all of them.
+    pub fn change_settings(&self, changes: &Value) -> Result<Value> {
+        self.json("PATCH", "/v1/settings", Some(changes))
+    }
+
+    /// `running`, `stopped` or `changing`.
+    pub fn engine_state(&self) -> Result<String> {
+        let v = self.json("GET", "/v1/engine", None)?;
+        Ok(v["state"].as_str().unwrap_or_default().to_string())
+    }
+
+    /// Tell the hub a window is open, for as long as the returned value lives.
+    pub fn open_window(&self) -> Result<Window> {
+        let mut a = self.send("GET", "/v1/window", None)?;
+        let mut line = String::new();
+        // The hub has counted the window once its first event is here.
+        a.body.read_line(&mut line).map_err(io_err)?;
+        if a.status != 200 || line.trim_end() != "event: ready" {
+            return Err(Error {
+                status: a.status,
+                message: "the hub didn't accept the window (is it stopping?)".into(),
+            });
+        }
+        Ok(Window { conn: a.body })
+    }
+
     /// Send a message and follow the reply: `on_event(name, data)` for every event as it arrives (`start`,
     /// `token`, ...). Returns the last event (`done` or `error`) and its data.
     pub fn reply(
@@ -178,5 +208,20 @@ impl Client {
         }
         last.filter(|(e, _)| e == "done" || e == "error")
             .ok_or_else(|| io_err("the reply ended without a done or error event"))
+    }
+}
+
+/// An open window, as the hub sees it. Dropping it (or the process ending in any way) closes it.
+pub struct Window {
+    conn: BufReader<UnixStream>,
+}
+
+impl Window {
+    /// Blocks until the hub has gone away.
+    pub fn wait_for_hub_to_stop(&mut self) {
+        let mut line = String::new();
+        while matches!(self.conn.read_line(&mut line), Ok(n) if n > 0) {
+            line.clear();
+        }
     }
 }
