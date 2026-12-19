@@ -24,6 +24,13 @@ development build, `~/Library/Application Support/Frazy` in a release build. Cha
 default one and the one its settings file names) is always refused. The folder holds `chatrecall.db`, `hub.sock`
 (mode 0600), `hub.lock` (one hub per folder) and `run/` (the engine's pidfile and log).
 
+**When it stops, and when the engine unloads:** the app holds `GET /v1/window` open while its window is. When the last
+window closes or crashes, the hub stops 5 seconds later, unless the `keep_running` setting is on (off by default).
+Started by hand, as above, it stays until SIGTERM or until a window has come and gone. The engine unloads after
+`engine_idle_minutes` without a reply (10 by default, `null` for never) and starts again with the next one. To try it:
+`frazy-hub-client window`, `frazy-hub-client engine` and `frazy-hub-client settings '{"engine_idle_minutes": 1}'`.
+The settings live in `settings.json` in the data folder.
+
 **API v1** is listed at the top of `src/hub.rs`. Every request but `GET /v1/hello` carries `Frazy-Api: 1`; a
 different version is refused (426) so an app and a hub of different versions never half-work together. Replies
 stream as Server-Sent Events. Only the user's own processes are answered (the socket's mode, plus a peer check).

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! `frazy-hub`: run the hub until SIGTERM or SIGINT.
 //!
-//!   frazy-hub [--data-folder PATH] [--engine-dir PATH] [--model FILE] [--ctx N] [--max-tokens N]
+//!   frazy-hub [--data-folder PATH] [--engine-dir PATH] [--model FILE] [--ctx N] [--max-tokens N] [--for-window]
 //!
 //! The data folder defaults to FRAZY_HOME, else a sandbox under the temp folder in a development build
 //! (`~/Library/Application Support/Frazy` in a release build). ChatRecall's own folder is always refused.
+//! With `--for-window` (how the app starts it) the hub stops if no window connects within 30 seconds. Once a
+//! window has been open, closing the last one stops the hub, unless the `keep_running` setting is on.
 //! The engine folder holds `llama-server`, its libraries and `frazy-engine-guard` (`trials/engine/stage.sh`
 //! builds one); the model defaults to FRAZY_MODEL.
 use std::path::PathBuf;
@@ -14,7 +16,7 @@ use frazy_hub::hub::{self, Config, EngineSource};
 
 fn usage() -> ! {
     eprintln!(
-        "usage: frazy-hub [--data-folder PATH] [--engine-dir PATH] [--model FILE] [--ctx N] [--max-tokens N]"
+        "usage: frazy-hub [--data-folder PATH] [--engine-dir PATH] [--model FILE] [--ctx N] [--max-tokens N] [--for-window]"
     );
     std::process::exit(2)
 }
@@ -35,9 +37,11 @@ fn main() {
         std::env::var_os("FRAZY_MODEL").map(PathBuf::from),
     );
     let (mut ctx, mut max_tokens) = (4096u32, 1024u32);
+    let mut for_window = false;
     while let Some(a) = args.next() {
         let mut value = || args.next().unwrap_or_else(|| usage());
         match a.as_str() {
+            "--for-window" => for_window = true,
             "--data-folder" => data = Some(PathBuf::from(value())),
             "--engine-dir" => engine_dir = Some(PathBuf::from(value())),
             "--model" => model = Some(PathBuf::from(value())),
@@ -74,6 +78,8 @@ fn main() {
         folder,
         engine,
         max_tokens,
+        for_window,
+        timing: hub::Timing::default(),
     }) {
         Ok(r) => r,
         Err(e) => {

@@ -251,6 +251,11 @@ impl Engine {
         self.client.busy()
     }
 
+    /// False once the server (or its guard) has ended, e.g. after a crash.
+    pub fn alive(&mut self) -> bool {
+        !self.stopped && matches!(self.child.try_wait(), Ok(None))
+    }
+
     /// Stop politely (SIGTERM), then force after `grace`. Returns how long it took.
     pub fn stop(&mut self, grace: Duration) -> io::Result<Duration> {
         let t0 = Instant::now();
@@ -258,6 +263,11 @@ impl Engine {
             return Ok(Duration::ZERO);
         }
         self.stopped = true;
+        // Already gone (a crash): its pid may belong to another process by now, so don't signal it.
+        if self.child.try_wait()?.is_some() {
+            let _ = fs::remove_file(self.runtime_dir.join(PIDFILE));
+            return Ok(t0.elapsed());
+        }
         unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
         while t0.elapsed() < grace {
             if self.child.try_wait()?.is_some() {

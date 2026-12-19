@@ -289,6 +289,22 @@ switching to Remote offers to erase the device's copy, and switching to Own copy
     (SMAppService), so it shows under Login Items. With "Keep Frazy running when the window is closed" off (the default),
     the window starts the hub and the hub stops when the window closes. The engine loads on demand and unloads after 10
     idle minutes
+
+    **1b results so far (2026-12-18): everything but the Login Item.** Registering with SMAppService needs a signed app
+    around the hub, so that part is still open: proven with a tiny test app, or left for 3a.
+    - **Engine unloading:** after `engine_idle_minutes` without a reply (10 by default, 1 to 1440, or null for never).
+      Never during a reply; the next reply starts it again. An engine that crashed is started again too
+    - **Settings:** `settings.json` in the data folder, read and changed through the hub (`GET` / `PATCH
+      /v1/settings`). Unknown keys are kept; a damaged file stops the hub with a message and is never rewritten
+    - **The window:** it holds `GET /v1/window` open, so the system tells the hub when it closes or crashes. With
+      `keep_running` off, the hub stops 5 s after the last window is gone (time for a window to restart), or once a
+      reply still being written has ended. The app starts the hub with `--for-window`: it stops if no window
+      connects within 30 s. A hub started by hand stays until it's told to stop, or a window has come and gone
+    - **Stopping mid-reply** now waits (up to 3 s) for what was written to be saved
+    - **Checked:** 10 new tests in CI with a stand-in `llama-server` program. By hand, with the real engine and
+      Qwen3-0.6B and a 1-minute limit: unloaded after 61 s (a 530 MB process gone), back on the next message; the hub
+      alone used no measurable CPU in 20 s and 4 MB of memory (development build); after `kill -9` of the window it
+      exited by itself in 5.1 s, with nothing left running
   - **1c — Staying safe and clean:** macOS restarts the hub after a crash; it stops cleanly at log-out; an app update
     replaces the old hub; the window reconnects if the hub restarts; logs never hold chat text. ChatRecall's CLI and MCP
     server can still open the same archive (the core's locks handle it)

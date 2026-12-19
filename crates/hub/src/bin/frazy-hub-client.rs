@@ -2,9 +2,12 @@
 //! `frazy-hub-client`: try the hub by hand.
 //!
 //!   frazy-hub-client [--data-folder PATH] hello | chats | new [TITLE] | show ID | send ID TEXT | stop
-//!                    | search QUERY | delete ID
+//!                    | search QUERY | delete ID | engine
+//!                    | settings [JSON] | window
 //!
-//! `send` prints the reply as it streams. The data folder is found as the hub finds it.
+//! `settings` shows the settings, or changes the ones named, e.g. `settings '{"keep_running": true}'`. `window`
+//! plays the app's window until it's interrupted or the hub stops. `send` prints the reply as it streams. The data folder is found as the
+//! hub finds it.
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -14,7 +17,7 @@ use serde_json::Value;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: frazy-hub-client [--data-folder PATH] hello | chats | new [TITLE] | show ID | send ID TEXT | stop | search QUERY | delete ID"
+        "usage: frazy-hub-client [--data-folder PATH] hello | chats | new [TITLE] | show ID | send ID TEXT | stop | search QUERY | delete ID | engine | settings [JSON] | window"
     );
     std::process::exit(2)
 }
@@ -99,6 +102,19 @@ fn main() {
                 }
             }),
         Some("delete") => c.delete(id(a.get(1).copied())).map(|v| print(&v)),
+        Some("engine") => c.engine_state().map(|s| println!("{s}")),
+        Some("settings") => match a.get(1) {
+            None => c.settings().map(|v| print(&v)),
+            Some(text) => {
+                let changes = serde_json::from_str(text).unwrap_or_else(|_| usage());
+                c.change_settings(&changes).map(|v| print(&v))
+            }
+        },
+        Some("window") => c.open_window().map(|mut w| {
+            println!("window open");
+            w.wait_for_hub_to_stop();
+            println!("the hub stopped");
+        }),
         _ => usage(),
     };
     if let Err(e) = result {

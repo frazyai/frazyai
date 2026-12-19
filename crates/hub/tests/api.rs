@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use frazy_engine::engine::Client as EngineClient;
 use frazy_hub::client::Client;
 use frazy_hub::folder;
-use frazy_hub::hub::{self, Config, EngineSource, Hub};
+use frazy_hub::hub::{self, Config, EngineSource, Hub, Timing};
 use serde_json::{Value, json};
 
 const KEY: &str = "test-key";
@@ -118,6 +118,8 @@ fn start_in(dir: tempfile::TempDir, engine: EngineClient) -> TestHub {
             model_name: "stand-in".into(),
         },
         max_tokens: 64,
+        for_window: false,
+        timing: Timing::default(),
     })
     .unwrap();
     let hub = running.hub();
@@ -451,6 +453,8 @@ fn one_hub_per_folder_and_the_socket_is_private() {
             model_name: "x".into(),
         },
         max_tokens: 1,
+        for_window: false,
+        timing: Timing::default(),
     });
     assert!(again.err().unwrap().contains("another hub"));
     // The first one still answers.

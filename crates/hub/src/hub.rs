@@ -13,6 +13,16 @@
 //! | `POST /v1/chats/{id}/reply` `{"content"}` | saves the message, then streams the model's reply as events: `start`, `token` (`{"text"}`), then `done` (`{"stopped", "message_id", "tokens_per_second"}`) or `error` |
 //! | `POST /v1/reply/stop` | stops the reply being written (what was written so far is saved, marked stopped) |
 //! | `GET /v1/search?q=&limit=` | the user's own keyword search, best first |
+//! | `GET /v1/window` | held open by the app for as long as its window is: one `ready` event, then nothing |
+//! | `GET /v1/settings` | the settings (`keep_running`, `engine_idle_minutes`) |
+//! | `PATCH /v1/settings` | changes the settings named in the body, and answers with all of them |
+//! | `GET /v1/engine` | `{"state"}`: `running`, `stopped`, or `changing` (starting or stopping) |
+//!
+//! **When the hub stops by itself:** once the last window has closed (or crashed: the system closes its
+//! connection either way) and [`Timing::window_grace`] has passed, unless `keep_running` is on or a reply is still
+//! being written. A hub no window ever opened runs until it's told to stop, unless it was started for one
+//! ([`Config::for_window`]). **When the engine unloads:** after `engine_idle_minutes` without a reply; the next
+//! reply starts it again.
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
@@ -20,8 +30,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chatrecall_core::json::Json;
 use chatrecall_core::models::{ConversationIn, MessageIn, StoredConversation, StoredMessage};
@@ -32,6 +42,7 @@ use serde_json::{Value, json};
 
 use crate::folder::DataFolder;
 use crate::http::{self, Request};
+use crate::settings::{ChangeError, Settings};
 
 /// The API this hub speaks. The app and the hub refuse each other when they differ.
 pub const API_VERSION: u32 = 1;
@@ -57,6 +68,42 @@ pub struct Config {
     pub folder: DataFolder,
     pub engine: EngineSource,
     pub max_tokens: u32,
+    /// Started by the app for its window: stop if no window connects within [`Timing::window_start`].
+    pub for_window: bool,
+    pub timing: Timing,
+}
+
+#[derive(Debug, Clone)]
+pub struct Timing {
+    /// How long the hub waits after its last window closed, in case the window is only restarting.
+    pub window_grace: Duration,
+    /// How long a hub started for a window waits for it to connect.
+    pub window_start: Duration,
+    /// Instead of the `engine_idle_minutes` setting (tests can't wait for minutes).
+    pub engine_idle: Option<Duration>,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            window_grace: Duration::from_secs(5),
+            window_start: Duration::from_secs(30),
+            engine_idle: None,
+        }
+    }
+}
+
+/// What decides when the engine unloads and when the hub stops.
+#[derive(Default)]
+struct Life {
+    windows: usize,
+    replying: bool,
+    /// When to stop if no window is open by then. `None` until a window has been open (or is expected).
+    stop_at: Option<Instant>,
+    /// When the last reply ended; `None` while one is written and once the engine is unloaded.
+    idle_since: Option<Instant>,
+    /// [`Hub::shutdown`] has finished.
+    stopped: bool,
 }
 
 struct Reply {
@@ -70,7 +117,37 @@ pub struct Hub {
     archive: Mutex<Archive>,
     engine: Mutex<Option<Engine>>,
     reply: Mutex<Option<Reply>>,
+    settings: Mutex<Settings>,
+    /// Never locked while holding another lock except `archive`; `settings` may be locked while holding it.
+    life: Mutex<Life>,
+    life_changed: Condvar,
     shutting_down: AtomicBool,
+}
+
+/// The one reply slot, claimed; freed when dropped, however the reply ends.
+struct ReplySlot<'a>(&'a Hub);
+
+impl Drop for ReplySlot<'_> {
+    fn drop(&mut self) {
+        *lock(&self.0.reply) = None;
+        self.0.update_life(|l| {
+            l.replying = false;
+            l.idle_since = Some(Instant::now());
+        });
+    }
+}
+
+/// An open window, counted for as long as it lives.
+struct Window<'a>(&'a Hub);
+
+impl Drop for Window<'_> {
+    fn drop(&mut self) {
+        let grace = self.0.config.timing.window_grace;
+        self.0.update_life(|l| {
+            l.windows -= 1;
+            l.stop_at = Some(Instant::now() + grace);
+        });
+    }
 }
 
 /// A bound hub: holds the folder's single-instance lock for as long as it lives.
@@ -114,6 +191,7 @@ pub fn bind(config: Config) -> Result<Running, String> {
             folder.path.display()
         ));
     }
+    let settings = Settings::load(&folder.path)?;
     let archive = Archive::open(&folder.archive().to_string_lossy())
         .map_err(|e| format!("can't open the archive: {e}"))?;
     // Holding the lock, any socket file left here is from a hub that is gone.
@@ -125,6 +203,12 @@ pub fn bind(config: Config) -> Result<Running, String> {
     let listener = listener.map_err(|e| format!("can't listen on {}: {e}", socket.display()))?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("can't protect the socket: {e}"))?;
+    let life = Life {
+        stop_at: config
+            .for_window
+            .then(|| Instant::now() + config.timing.window_start),
+        ..Default::default()
+    };
     Ok(Running {
         listener,
         hub: Arc::new(Hub {
@@ -132,6 +216,9 @@ pub fn bind(config: Config) -> Result<Running, String> {
             archive: Mutex::new(archive),
             engine: Mutex::new(None),
             reply: Mutex::new(None),
+            settings: Mutex::new(settings),
+            life: Mutex::new(life),
+            life_changed: Condvar::new(),
             shutting_down: AtomicBool::new(false),
         }),
         _lock: lock_file,
@@ -143,8 +230,10 @@ impl Running {
         self.hub.clone()
     }
 
-    /// Answer connections until [`Hub::shutdown`]; each connection gets its own thread.
+    /// Answer connections until [`Hub::shutdown`] has finished; each connection gets its own thread.
     pub fn serve(self) {
+        let hub = self.hub.clone();
+        std::thread::spawn(move || hub.look_after_itself());
         for conn in self.listener.incoming() {
             if self.hub.shutting_down.load(Ordering::SeqCst) {
                 break;
@@ -153,6 +242,8 @@ impl Running {
             let hub = self.hub.clone();
             std::thread::spawn(move || hub.handle(conn));
         }
+        // Any connection can end the loop once a shutdown has begun; the caller may exit only when it's done.
+        self.hub.wait_stopped();
     }
 }
 
@@ -197,24 +288,158 @@ impl Hub {
         &self.config.folder
     }
 
-    /// Stop the reply being written, stop the engine, and remove the socket file. Safe to call more than once.
+    /// Stop the reply being written (what was written is saved), stop the engine, and remove the socket file.
+    /// Returns when that is done, whoever began it.
     pub fn shutdown(&self) {
         if self.shutting_down.swap(true, Ordering::SeqCst) {
-            return;
+            return self.wait_stopped();
         }
         self.stop_reply();
-        if let Some(mut e) = lock(&self.engine).take() {
-            let _ = e.stop(Duration::from_secs(5));
+        // Give the stopped reply time to be saved.
+        let _ =
+            self.life_changed
+                .wait_timeout_while(lock(&self.life), Duration::from_secs(3), |l| l.replying);
+        // An engine that is just starting holds this lock until it's ready. Don't wait that long: the guard stops
+        // it when this process ends.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match self.engine.try_lock() {
+                Ok(mut slot) => {
+                    if let Some(mut e) = slot.take() {
+                        let _ = e.stop(Duration::from_secs(5));
+                    }
+                    break;
+                }
+                Err(TryLockError::Poisoned(_)) => break,
+                Err(TryLockError::WouldBlock) if Instant::now() > deadline => break,
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+            }
         }
         // Wake the accept loop so it sees the flag, then take the socket away.
         let socket = self.config.folder.socket();
         let _ = UnixStream::connect(&socket);
         let _ = std::fs::remove_file(&socket);
+        self.update_life(|l| l.stopped = true);
     }
 
-    /// True while the bundled engine is running.
-    pub fn engine_running(&self) -> bool {
-        lock(&self.engine).is_some()
+    fn wait_stopped(&self) {
+        drop(
+            self.life_changed
+                .wait_while(lock(&self.life), |l| !l.stopped),
+        );
+    }
+
+    fn update_life(&self, change: impl FnOnce(&mut Life)) {
+        change(&mut lock(&self.life));
+        self.life_changed.notify_all();
+    }
+
+    /// Unloads the idle engine and stops the hub when its time comes (see the top of this file). Sleeps until the
+    /// next of those moments, or until something changes, so an idle hub does nothing at all.
+    fn look_after_itself(&self) {
+        let mut life = lock(&self.life);
+        loop {
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
+            let (keep, idle) = {
+                let s = lock(&self.settings);
+                (s.keep_running, self.config.timing.engine_idle.or(s.idle()))
+            };
+            let stop_at = life
+                .stop_at
+                .filter(|_| life.windows == 0 && !life.replying && !keep);
+            let unload_at = life.idle_since.zip(idle).map(|(t, d)| t + d);
+            let now = Instant::now();
+            if stop_at.is_some_and(|t| t <= now) {
+                drop(life);
+                eprintln!("frazy-hub: stopping (no window is open)");
+                return self.shutdown();
+            }
+            if unload_at.is_some_and(|t| t <= now) {
+                life.idle_since = None;
+                drop(life);
+                self.unload_engine();
+                life = lock(&self.life);
+                continue;
+            }
+            life = match stop_at.into_iter().chain(unload_at).min() {
+                Some(t) => {
+                    self.life_changed
+                        .wait_timeout(life, t - now)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+                None => self
+                    .life_changed
+                    .wait(life)
+                    .unwrap_or_else(|e| e.into_inner()),
+            };
+        }
+    }
+
+    fn unload_engine(&self) {
+        let reply = lock(&self.reply);
+        if reply.is_some() {
+            return; // one has just begun; its end starts the clock again
+        }
+        let mut slot = lock(&self.engine);
+        // A reply may begin now, but it waits for the engine's lock: the old server is gone before a new one starts.
+        drop(reply);
+        if let Some(mut e) = slot.take() {
+            let _ = e.stop(Duration::from_secs(5));
+            eprintln!("frazy-hub: engine unloaded (idle)");
+        }
+    }
+
+    fn engine_state(&self) -> &'static str {
+        match self.engine.try_lock() {
+            Ok(mut slot) => {
+                if slot.as_mut().is_some_and(Engine::alive) {
+                    "running"
+                } else {
+                    "stopped"
+                }
+            }
+            Err(_) => "changing",
+        }
+    }
+
+    /// Hold the connection open until the app's end closes.
+    fn window(&self, conn: &mut UnixStream) -> Result<(), Fail> {
+        self.update_life(|l| l.windows += 1);
+        let _open = Window(self);
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err((503, "the hub is stopping: start it again".into()));
+        }
+        http::start_events(conn)
+            .and_then(|()| http::write_event(conn, "ready", &json!({})))
+            .map_err(internal)?;
+        let mut buf = [0u8; 64];
+        while matches!(conn.read(&mut buf), Ok(n) if n > 0) {}
+        Ok(())
+    }
+
+    fn change_settings(&self, changes: &Value) -> Result<Value, Fail> {
+        let Some(changes) = changes.as_object() else {
+            return Err((400, "send the settings to change as an object".into()));
+        };
+        let now = {
+            let mut s = lock(&self.settings);
+            s.change(changes).map_err(|e| match e {
+                ChangeError::Invalid(m) => (400, m),
+                ChangeError::NotSaved(m) => (500, m),
+            })?;
+            s.to_json()
+        };
+        let grace = self.config.timing.window_grace;
+        self.update_life(|l| {
+            // Turned off with no window open: the same wait as after closing one.
+            if l.stop_at.is_some_and(|t| t < Instant::now() + grace) {
+                l.stop_at = Some(Instant::now() + grace);
+            }
+        });
+        Ok(now)
     }
 
     fn handle(&self, mut conn: UnixStream) {
@@ -300,7 +525,17 @@ impl Hub {
                 };
                 ok(self.search(q, limit)?)
             }
-            (_, ["", "v1", "chats"] | ["", "v1", "chats", _] | ["", "v1", "chats", _, "reply"])
+            ("GET", ["", "v1", "window"]) => {
+                self.window(conn)?;
+                Ok(None)
+            }
+            ("GET", ["", "v1", "settings"]) => ok(lock(&self.settings).to_json()),
+            ("PATCH", ["", "v1", "settings"]) => {
+                ok(self.change_settings(&req.json().map_err(|e| (400, e))?)?)
+            }
+            ("GET", ["", "v1", "engine"]) => ok(json!({ "state": self.engine_state() })),
+            (_, ["", "v1", "window" | "settings" | "engine"])
+            | (_, ["", "v1", "chats"] | ["", "v1", "chats", _] | ["", "v1", "chats", _, "reply"])
             | (_, ["", "v1", "reply", "stop"] | ["", "v1", "search"] | ["", "v1", "hello"]) => {
                 Err((405, format!("{m} isn't used on {}", req.path)))
             }
@@ -451,9 +686,16 @@ impl Hub {
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let mut slot = lock(&self.engine);
-                if let Some(e) = slot.as_ref() {
+                if self.shutting_down.load(Ordering::SeqCst) {
+                    return Err("the hub is stopping".into());
+                }
+                // One that died since the last reply is started again.
+                if let Some(e) = slot.as_mut()
+                    && e.alive()
+                {
                     return Ok((e.client(), name));
                 }
+                *slot = None;
                 if !model.is_file() {
                     return Err(format!("the model file {} isn't there", model.display()));
                 }
@@ -486,8 +728,8 @@ impl Hub {
     }
 
     fn reply(&self, out: &mut UnixStream, id: i64, text: &str) -> Result<(), Fail> {
-        // Check and save the user's message first; only then claim the one reply slot and start streaming.
-        let history = {
+        // Check, claim the one reply slot and save the user's message; only then start streaming.
+        let (history, _slot) = {
             let a = lock(&self.archive);
             let conv = self.find(&a, id)?;
             if conv.source != SOURCE {
@@ -498,38 +740,37 @@ impl Hub {
                     ),
                 ));
             }
-            {
-                let mut slot = lock(&self.reply);
-                if slot.is_some() {
-                    return Err((
-                        409,
-                        "a reply is already being written: stop it first".into(),
-                    ));
-                }
-                *slot = Some(Reply {
-                    chat_id: id,
-                    canceller: None,
-                    stop_requested: false,
-                });
-            }
-            let saved = self.append(&a, &conv, "user", text, None, Json::empty_object());
-            if let Err(e) = saved {
-                *lock(&self.reply) = None;
-                return Err(e);
-            }
-            let messages = archive::messages(&a, id, false).map_err(internal);
-            match messages {
-                Ok(m) => m,
-                Err(e) => {
-                    *lock(&self.reply) = None;
-                    return Err(e);
-                }
-            }
+            let claimed = self.claim_reply(id)?;
+            self.append(&a, &conv, "user", text, None, Json::empty_object())?;
+            (archive::messages(&a, id, false).map_err(internal)?, claimed)
         };
         let user_message_id = history.last().map(|m| m.id);
-        let result = self.stream_reply(out, id, &history, user_message_id);
-        *lock(&self.reply) = None;
-        result
+        self.stream_reply(out, id, &history, user_message_id)
+    }
+
+    fn claim_reply(&self, chat_id: i64) -> Result<ReplySlot<'_>, Fail> {
+        {
+            let mut slot = lock(&self.reply);
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return Err((503, "the hub is stopping: start it again".into()));
+            }
+            if slot.is_some() {
+                return Err((
+                    409,
+                    "a reply is already being written: stop it first".into(),
+                ));
+            }
+            *slot = Some(Reply {
+                chat_id,
+                canceller: None,
+                stop_requested: false,
+            });
+        }
+        self.update_life(|l| {
+            l.replying = true;
+            l.idle_since = None;
+        });
+        Ok(ReplySlot(self))
     }
 
     fn stream_reply(
