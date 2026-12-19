@@ -8,7 +8,8 @@
 //!               + 64 MiB for the server process itself.
 //! The limit is Metal's recommendedMaxWorkingSetSize, the same number llama.cpp plans against,
 //! and the 1 GiB margin is llama.cpp's own default `--fit-target`.
-use crate::{gguf, metal};
+use crate::gguf;
+use frazy_platform::memory;
 use std::io;
 use std::path::Path;
 
@@ -115,8 +116,8 @@ pub fn compute_bytes(s: &Shape, ctx: u64) -> u64 {
 pub fn estimate(model: &Path, ctx: u64) -> io::Result<Estimate> {
     let s = shape(model)?;
     let weights = std::fs::metadata(model)?.len();
-    let ram = metal::total_ram();
-    let limit = metal::recommended_max_working_set().unwrap_or(ram * 2 / 3);
+    let ram = memory::total();
+    let limit = memory::for_gpu().unwrap_or(ram * 2 / 3);
     let kv = kv_bytes(&s, ctx);
     let compute = compute_bytes(&s, ctx);
     let total = weights + kv + compute + OVERHEAD;
@@ -146,7 +147,7 @@ pub fn estimate(model: &Path, ctx: u64) -> io::Result<Estimate> {
             ));
         }
     }
-    let available_now = metal::available_ram();
+    let available_now = memory::available();
     if let Some(a) = available_now {
         if total > a && verdict != Verdict::DoesNotFit {
             notes.push(format!(

@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! frazy-engine-guard --parent PID --pidfile PATH -- /path/to/llama-server ARGS...
 //!
-//! macOS has no "kill my child when I die" flag (Linux's PR_SET_PDEATHSIG). This tiny helper sits
-//! between the app and `llama-server`: it starts the server, then waits on kqueue for whichever comes
-//! first — the app exiting (for any reason, `kill -9` included), the server exiting, or a SIGTERM/SIGINT
-//! asking it to stop. When the app or a signal ends things, it stops the server (SIGTERM, then SIGKILL
-//! after a grace period) and exits. It never outlives both.
+//! Sits between the hub and `llama-server`, so that the server never outlives the hub: it starts the server, then waits
+//! for whichever comes first: the hub ending (for any reason, `kill -9` included), the server ending, or being asked to
+//! stop. When the hub or a request ends things, it asks the server to stop, and kills it after a grace period. How it
+//! notices is in `frazy_platform::guard`.
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
+
+use frazy_platform::guard::{self, Event};
+use frazy_platform::process;
 
 const GRACE: Duration = Duration::from_secs(4);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    let (mut parent, mut pidfile, mut rest) = (None::<i32>, None::<String>, None::<Vec<String>>);
+    let (mut parent, mut pidfile, mut rest) = (None::<u32>, None::<String>, None::<Vec<String>>);
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -43,53 +45,28 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
-    unsafe {
-        // A blocked-signal mask is inherited across exec. Apps often start us from a thread that
-        // blocks signals (a GCD worker in the SwiftUI app did), which left llama-server deaf to SIGTERM.
-        let mut empty: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut empty);
-        libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
-        // Receive SIGTERM/SIGINT through kqueue instead of dying from them.
-        libc::signal(libc::SIGTERM, libc::SIG_IGN);
-        libc::signal(libc::SIGINT, libc::SIG_IGN);
-    }
-
+    guard::prepare();
     let mut cmd = Command::new(server);
-    cmd.args(server_args);
-    // "Ignored" is inherited across exec too: give the server default SIGTERM/SIGINT handling back.
-    unsafe {
-        use std::os::unix::process::CommandExt;
-        cmd.pre_exec(|| {
-            libc::signal(libc::SIGTERM, libc::SIG_DFL);
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
-            Ok(())
-        });
-    }
-    let mut child = match cmd.spawn() {
+    let mut child = match guard::server_command(cmd.args(server_args)).spawn() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("frazy-engine-guard: cannot start {server}: {e}");
             return ExitCode::from(1);
         }
     };
-    let cpid = child.id() as i32;
     if let Some(p) = &pidfile {
-        let _ = std::fs::write(p, cpid.to_string());
+        let _ = std::fs::write(p, child.id().to_string());
     }
 
-    let reason = unsafe { wait_for_event(parent, cpid) };
-    let code = match reason {
+    let code = match guard::wait(parent, child.id()) {
         Event::ServerExited => {
             let st = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
             ExitCode::from(st as u8)
         }
-        Event::ParentExited | Event::Signal => {
-            unsafe { libc::kill(cpid, libc::SIGTERM) };
+        Event::ParentExited | Event::AskedToStop => {
+            process::ask_to_stop(child.id());
             let t0 = Instant::now();
-            loop {
-                if let Ok(Some(_)) = child.try_wait() {
-                    break;
-                }
+            while !matches!(child.try_wait(), Ok(Some(_))) {
                 if t0.elapsed() > GRACE {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -104,68 +81,4 @@ fn main() -> ExitCode {
         let _ = std::fs::remove_file(p);
     }
     code
-}
-
-enum Event {
-    ParentExited,
-    ServerExited,
-    Signal,
-}
-
-unsafe fn wait_for_event(parent: i32, child: i32) -> Event {
-    let kq = libc::kqueue();
-    if kq < 0 {
-        // Without kqueue, fall back to polling the parent.
-        loop {
-            if libc::getppid() != parent || libc::kill(parent, 0) != 0 {
-                return Event::ParentExited;
-            }
-            let mut st = 0;
-            if libc::waitpid(child, &mut st, libc::WNOHANG) == child {
-                return Event::ServerExited;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-    }
-    let ev = |ident: usize, filter: i16, fflags: u32| libc::kevent {
-        ident,
-        filter,
-        flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
-        fflags,
-        data: 0,
-        udata: std::ptr::null_mut(),
-    };
-    let changes = [
-        ev(parent as usize, libc::EVFILT_PROC, libc::NOTE_EXIT),
-        ev(child as usize, libc::EVFILT_PROC, libc::NOTE_EXIT),
-        ev(libc::SIGTERM as usize, libc::EVFILT_SIGNAL, 0),
-        ev(libc::SIGINT as usize, libc::EVFILT_SIGNAL, 0),
-    ];
-    // Register each one on its own, so a parent that is already gone (ESRCH) is seen at once.
-    for (i, c) in changes.iter().enumerate() {
-        if libc::kevent(kq, c, 1, std::ptr::null_mut(), 0, std::ptr::null()) < 0 {
-            match i {
-                0 => return Event::ParentExited,
-                1 => return Event::ServerExited,
-                _ => {}
-            }
-        }
-    }
-    // The parent may have died before we registered: then we were re-parented to launchd.
-    if libc::getppid() != parent {
-        return Event::ParentExited;
-    }
-    loop {
-        let mut out: libc::kevent = std::mem::zeroed();
-        let n = libc::kevent(kq, std::ptr::null(), 0, &mut out, 1, std::ptr::null());
-        if n <= 0 {
-            continue;
-        }
-        match out.filter {
-            libc::EVFILT_SIGNAL => return Event::Signal,
-            libc::EVFILT_PROC if out.ident == parent as usize => return Event::ParentExited,
-            libc::EVFILT_PROC => return Event::ServerExited,
-            _ => {}
-        }
-    }
 }

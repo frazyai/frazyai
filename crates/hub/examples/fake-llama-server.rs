@@ -20,8 +20,10 @@ fn main() {
     };
     let key = format!("authorization: bearer {}", value("--api-key"));
     // The real guard stops llama-server when the hub dies; the tests' stand-in guard can't.
-    std::thread::spawn(|| {
-        while unsafe { libc::getppid() } != 1 {
+    // An orphan's new parent isn't always process 1, so look for a change.
+    let parent = unsafe { libc::getppid() };
+    std::thread::spawn(move || {
+        while unsafe { libc::getppid() } == parent {
             std::thread::sleep(Duration::from_millis(50));
         }
         std::process::exit(0);

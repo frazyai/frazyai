@@ -4,9 +4,10 @@
 //! is kept (`hub.log.1`), each up to [`MAX_BYTES`].
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+use frazy_platform::{files, local_time};
 
 pub const FILE_NAME: &str = "hub.log";
 pub const MAX_BYTES: u64 = 512 << 10;
@@ -22,11 +23,7 @@ static LOG: Mutex<Option<Log>> = Mutex::new(None);
 
 impl Log {
     fn open(path: PathBuf, max: u64) -> std::io::Result<Log> {
-        let file = File::options()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(&path)?;
+        let file = files::private(File::options().append(true).create(true)).open(&path)?;
         let size = file.metadata()?.len();
         Ok(Log {
             path,
@@ -69,22 +66,6 @@ pub fn write(message: &str) {
     }
 }
 
-fn local_time() -> String {
-    let mut out = [0u8; 32];
-    let n = unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&now, &mut tm);
-        libc::strftime(
-            out.as_mut_ptr().cast(),
-            out.len(),
-            c"%Y-%m-%d %H:%M:%S".as_ptr(),
-            &tm,
-        )
-    };
-    String::from_utf8_lossy(&out[..n]).into_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,6 +83,5 @@ mod tests {
         assert!(fs::metadata(&old).unwrap().len() <= 100);
         assert!(fs::read_to_string(&path).unwrap().ends_with("number 49\n"));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
-        assert_eq!(local_time().len(), 19);
     }
 }

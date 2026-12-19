@@ -26,10 +26,7 @@
 //! ([`Config::for_window`]). **When the engine unloads:** after `engine_idle_minutes` without a reply; the next
 //! reply starts it again.
 use std::fs::File;
-use std::io::{self, Read};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
@@ -40,6 +37,8 @@ use chatrecall_core::models::{ConversationIn, MessageIn, StoredConversation, Sto
 use chatrecall_core::{Archive, archive, search};
 use frazy_engine::engine::{Client, Engine, EngineConfig};
 use frazy_engine::http::Canceller;
+use frazy_platform::ipc::{self, Listener, Stream};
+use frazy_platform::random_hex;
 use serde_json::{Value, json};
 
 use crate::draft::{self, Draft};
@@ -186,7 +185,7 @@ impl std::fmt::Display for BindError {
 
 /// A bound hub: holds the folder's single-instance lock for as long as it lives.
 pub struct Running {
-    listener: UnixListener,
+    listener: Listener,
     hub: Arc<Hub>,
     _lock: File,
 }
@@ -196,12 +195,6 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-}
-
-fn random_hex(n: usize) -> io::Result<String> {
-    let mut b = vec![0u8; n];
-    File::open("/dev/urandom")?.read_exact(&mut b)?;
-    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -220,7 +213,10 @@ pub fn bind(config: Config) -> Result<Running, BindError> {
         .open(folder.lock())
         .map_err(|e| BindError::Problem(format!("can't open the hub's lock file: {e}")))?;
     let patience = Instant::now() + Duration::from_secs(5);
-    while unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    while let Err(e) = lock_file.try_lock() {
+        if let std::fs::TryLockError::Error(e) = e {
+            return Err(BindError::Problem(format!("can't lock the folder: {e}")));
+        }
         // With no socket, the other hub is on its way out (or only just starting): see which.
         if folder.socket().exists() || Instant::now() > patience {
             return Err(BindError::AlreadyRunning(folder.path));
@@ -260,13 +256,8 @@ fn open(config: Config, lock_file: File) -> Result<Running, String> {
         .map_err(|e| format!("can't open the archive: {e}"))?;
     // Holding the lock, any socket file left here is from a hub that is gone.
     let socket = folder.socket();
-    let _ = std::fs::remove_file(&socket);
-    let old = unsafe { libc::umask(0o077) };
-    let listener = UnixListener::bind(&socket);
-    unsafe { libc::umask(old) };
-    let listener = listener.map_err(|e| format!("can't listen on {}: {e}", socket.display()))?;
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("can't protect the socket: {e}"))?;
+    let listener = Listener::bind(&socket)
+        .map_err(|e| format!("can't listen on {}: {e}", socket.display()))?;
     let life = Life {
         stop_at: config
             .for_window
@@ -303,7 +294,8 @@ impl Running {
     pub fn serve(self) {
         let hub = self.hub.clone();
         std::thread::spawn(move || hub.look_after_itself());
-        for conn in self.listener.incoming() {
+        loop {
+            let conn = self.listener.accept();
             if self.hub.shutting_down.load(Ordering::SeqCst) {
                 break;
             }
@@ -314,13 +306,6 @@ impl Running {
         // Any connection can end the loop once a shutdown has begun; the caller may exit only when it's done.
         self.hub.wait_stopped();
     }
-}
-
-/// The euid of the process on the other end of the socket.
-fn peer_uid(conn: &UnixStream) -> Option<libc::uid_t> {
-    let (mut uid, mut gid) = (0, 0);
-    let ok = unsafe { libc::getpeereid(conn.as_raw_fd(), &mut uid, &mut gid) } == 0;
-    ok.then_some(uid)
 }
 
 fn is_hub_stop(path: &str) -> bool {
@@ -397,7 +382,7 @@ impl Hub {
         }
         // Wake the accept loop so it sees the flag, then take the socket away.
         let socket = self.config.folder.socket();
-        let _ = UnixStream::connect(&socket);
+        let _ = ipc::connect(&socket);
         let _ = std::fs::remove_file(&socket);
         starts::end(&self.config.folder.runtime());
         self.update_life(|l| l.stopped = true);
@@ -487,7 +472,7 @@ impl Hub {
     }
 
     /// Hold the connection open until the app's end closes.
-    fn window(&self, conn: &mut UnixStream) -> Result<(), Fail> {
+    fn window(&self, conn: &mut Stream) -> Result<(), Fail> {
         self.update_life(|l| l.windows += 1);
         let _open = Window(self);
         if self.shutting_down.load(Ordering::SeqCst) {
@@ -523,8 +508,8 @@ impl Hub {
         Ok(now)
     }
 
-    fn handle(&self, mut conn: UnixStream) {
-        if peer_uid(&conn) != Some(unsafe { libc::geteuid() }) {
+    fn handle(&self, mut conn: Stream) {
+        if !ipc::peer(&conn).is_ok_and(|p| p.same_user) {
             let _ = http::write_error(&mut conn, 403, "only the user who runs the hub may use it");
             return;
         }
@@ -562,7 +547,7 @@ impl Hub {
         }
     }
 
-    fn route(&self, conn: &mut UnixStream, req: &Request) -> Result<Option<(u16, Value)>, Fail> {
+    fn route(&self, conn: &mut Stream, req: &Request) -> Result<Option<(u16, Value)>, Fail> {
         let parts: Vec<&str> = req.path.trim_end_matches('/').split('/').collect();
         let m = req.method.as_str();
         if parts == ["", "v1", "hello"] && m == "GET" {
@@ -821,7 +806,7 @@ impl Hub {
         true
     }
 
-    fn reply(&self, out: &mut UnixStream, id: i64, text: &str) -> Result<(), Fail> {
+    fn reply(&self, out: &mut Stream, id: i64, text: &str) -> Result<(), Fail> {
         // Check, claim the one reply slot and save the user's message; only then start streaming.
         let (history, _slot) = {
             let a = lock(&self.archive);
@@ -896,13 +881,13 @@ impl Hub {
 
     fn stream_reply(
         &self,
-        out: &mut UnixStream,
+        out: &mut Stream,
         id: i64,
         history: &[StoredMessage],
         user_message_id: Option<i64>,
     ) -> Result<(), Fail> {
         let send =
-            |out: &mut UnixStream, event: &str, data: Value| http::write_event(out, event, &data);
+            |out: &mut Stream, event: &str, data: Value| http::write_event(out, event, &data);
         http::start_events(out).map_err(internal)?;
         let mut client_gone = send(
             out,

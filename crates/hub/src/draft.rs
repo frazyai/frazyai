@@ -7,9 +7,9 @@
 //! owner can read it, and it never outlives its chat.
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use frazy_platform::files;
 use serde::{Deserialize, Serialize};
 
 pub const FILE_NAME: &str = "reply.draft";
@@ -32,11 +32,7 @@ fn path(runtime: &Path) -> PathBuf {
 
 impl Draft {
     pub fn start(runtime: &Path, head: &Head) -> io::Result<Draft> {
-        let mut file = File::options()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
+        let mut file = files::private(File::options().write(true).create(true).truncate(true))
             .open(path(runtime))?;
         let mut line = serde_json::to_vec(head)?;
         line.push(b'\n');

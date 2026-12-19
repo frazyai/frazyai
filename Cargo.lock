@@ -174,8 +174,10 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 name = "frazy-engine"
 version = "0.0.1"
 dependencies = [
+ "frazy-platform",
  "libc",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -184,9 +186,18 @@ version = "0.0.1"
 dependencies = [
  "chatrecall-core",
  "frazy-engine",
+ "frazy-platform",
  "libc",
  "serde",
  "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "frazy-platform"
+version = "0.0.1"
+dependencies = [
+ "libc",
  "tempfile",
 ]
 

@@ -20,7 +20,8 @@ kill %1                                     # SIGTERM: stops the engine, removes
 ```
 
 **Where the data goes:** `--data-folder`, else `FRAZY_HOME`, else a sandbox (`$TMPDIR/frazy-dev/home`) in a
-development build, `~/Library/Application Support/Frazy` in a release build. ChatRecall's own data folder (its
+development build. In a release build: `~/Library/Application Support/Frazy` on macOS, `~/.local/share/frazy` (or
+`$XDG_DATA_HOME/frazy`) on Linux. ChatRecall's own data folder (its
 default one and the one its settings file names) is always refused. The folder holds `chatrecall.db`, `hub.sock`
 (mode 0600), `hub.lock` (one hub per folder) and `run/` (the engine's pidfile and log).
 

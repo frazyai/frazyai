@@ -12,6 +12,7 @@ use frazy_hub::client::Client;
 use frazy_hub::folder;
 use frazy_hub::hub::{self, Config, EngineSource, Timing};
 use frazy_hub::launcher::{Launcher, Start, Status};
+use frazy_platform::ipc;
 
 const HUB: &str = env!("CARGO_BIN_EXE_frazy-hub");
 const LONG: Duration = Duration::from_secs(20);
@@ -191,20 +192,8 @@ fn the_window_comes_back_after_a_hub_crash() {
 
 /// The process that listens on the hub's socket.
 fn hub_pid(home: &Path) -> i32 {
-    use std::os::fd::AsRawFd;
-    let conn = std::os::unix::net::UnixStream::connect(home.join("hub.sock")).unwrap();
-    let (mut pid, mut len) = (0i32, 4);
-    let ok = unsafe {
-        libc::getsockopt(
-            conn.as_raw_fd(),
-            libc::SOL_LOCAL,
-            libc::LOCAL_PEERPID,
-            (&raw mut pid).cast(),
-            &mut len,
-        )
-    };
-    assert!(ok == 0 && pid > 1);
-    pid
+    let conn = ipc::connect(&home.join("hub.sock")).unwrap();
+    ipc::peer(&conn).unwrap().pid.unwrap() as i32
 }
 
 /// A hub of another version, in this process.
