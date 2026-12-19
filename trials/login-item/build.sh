@@ -7,7 +7,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 id=ai.frazy.trial.login-item
-home="${TMPDIR%/}/frazy-login-item-trial/home"
+home=${FRAZY_TRIAL_HOME:-"${TMPDIR%/}/frazy-login-item-trial/home"}
 version=${1:-0.0.1}
 out="$here/${2:-build}"
 app="$out/Frazy Login Item Trial.app"
