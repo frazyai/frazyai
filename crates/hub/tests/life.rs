@@ -2,6 +2,7 @@
 //! When the engine unloads and when the hub stops by itself, with the engine started as the app starts it: a
 //! `llama-server` program, here a stand-in (`examples/fake-llama-server.rs`) behind a small stand-in guard.
 mod common;
+use common::engine_pid as pid;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -86,11 +87,6 @@ fn pidfile(home: &Path) -> PathBuf {
     home.join("run/llama-server.pid")
 }
 
-fn pid(home: &Path) -> i32 {
-    let text = std::fs::read_to_string(pidfile(home)).unwrap();
-    text.trim().parse().unwrap()
-}
-
 fn wait(what: &str, mut ok: impl FnMut() -> bool) {
     let t = Instant::now();
     while !ok() {
@@ -125,7 +121,7 @@ fn an_idle_engine_unloads_and_comes_back() {
     wait("the engine to unload", || {
         t.c.engine_state().unwrap() == "stopped"
     });
-    assert!(unsafe { libc::kill(first, 0) } != 0, "its process is gone");
+    assert!(!common::engine_runs(first), "its process is gone");
     assert_eq!(t.c.reply(id, "Again", |_, _| {}).unwrap().0, "done");
     assert_ne!(pid(&t.home), first);
     let chat = t.c.chat(id).unwrap();

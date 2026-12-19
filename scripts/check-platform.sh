@@ -8,7 +8,7 @@ found=$(git ls-files --cached --others --exclude-standard 'crates/*/src/*.rs' | 
   xargs awk '
     FNR == 1 { tests = 0 }
     /^#\[cfg\(test\)\]/ { tests = 1 }
-    !tests && !/^ *\/\// && /libc::|std::os::(unix|linux|macos|fd|windows)|cfg!?\((unix|windows|target_os)|"\/dev\/|"\/proc\/|launchctl|systemctl/ {
+    !tests && !/^ *\/\// && /libc::|windows_sys|std::os::(unix|linux|macos|fd|windows)|cfg!?\((unix|windows|target_os)|"\/dev\/|"\/proc\/|launchctl|systemctl/ {
       print FILENAME ":" FNR ": " $0
     }')
 if [ -n "$found" ]; then

@@ -5,6 +5,8 @@
 //!   cargo test -p frazy-hub --test real_engine -- --ignored
 //!
 //! FRAZY_ENGINE_DIR and FRAZY_MODEL override where they are looked for.
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -23,7 +25,8 @@ fn model() -> PathBuf {
     std::env::var_os("FRAZY_MODEL")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+            std::env::home_dir()
+                .unwrap_or_default()
                 .join(".cache/frazy-trials/models/Qwen3-0.6B-Q8_0.gguf")
         })
 }
@@ -53,23 +56,13 @@ fn wait(what: &str, limit: Duration, mut ok: impl FnMut() -> bool) {
     }
 }
 
-fn server_pid(home: &Path) -> i32 {
-    std::fs::read_to_string(home.join("run/llama-server.pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap()
-}
-
-fn alive(pid: i32) -> bool {
-    unsafe { libc::kill(pid, 0) == 0 }
-}
-
 #[test]
 #[ignore = "needs the staged engine and the test model"]
 fn the_hub_with_the_real_engine() {
     assert!(
-        engine_dir().join("llama-server").is_file(),
+        engine_dir()
+            .join(format!("llama-server{}", std::env::consts::EXE_SUFFIX))
+            .is_file(),
         "run trials/engine/stage.sh first"
     );
     assert!(model().is_file(), "run trials/engine/fetch.sh first");
@@ -93,8 +86,8 @@ fn the_hub_with_the_real_engine() {
     );
     assert_eq!(event, "done", "{done}");
     assert_eq!(done["stopped"], false);
-    let pid = server_pid(&home);
-    assert!(alive(pid));
+    let pid = common::engine_pid(&home);
+    assert!(common::engine_runs(pid));
     let chat = c.chat(id).unwrap();
     assert!(
         !chat["messages"][1]["content"]
@@ -139,16 +132,16 @@ fn the_hub_with_the_real_engine() {
             .is_empty()
     );
 
-    // SIGTERM: the hub stops the engine and takes its socket away.
-    unsafe { libc::kill(hub.id() as i32, libc::SIGTERM) };
+    // Log-out: the hub stops the engine and takes its socket away.
+    common::log_out(&hub);
     let status = hub.wait().unwrap();
     assert!(status.success(), "{status}");
     wait("llama-server to stop", Duration::from_secs(6), || {
-        !alive(pid)
+        !common::engine_runs(pid)
     });
     assert!(!home.join("hub.sock").exists());
 
-    // kill -9 of the hub mid-reply: the guard takes llama-server down with it.
+    // kill -9 of the hub mid-reply: llama-server goes down with it.
     let (mut hub, c) = start_hub(&home);
     let id = c.create_chat(None).unwrap()["id"].as_i64().unwrap();
     let c2 = c.clone();
@@ -161,15 +154,13 @@ fn the_hub_with_the_real_engine() {
         });
     });
     rx.recv_timeout(Duration::from_secs(60)).unwrap();
-    let pid = server_pid(&home);
+    let pid = common::engine_pid(&home);
     hub.kill().unwrap();
     hub.wait().unwrap();
     let t = Instant::now();
-    wait(
-        "the guard to stop llama-server",
-        Duration::from_secs(6),
-        || !alive(pid),
-    );
+    wait("llama-server to go too", Duration::from_secs(6), || {
+        !common::engine_runs(pid)
+    });
     eprintln!(
         "llama-server gone {} ms after kill -9 of the hub",
         t.elapsed().as_millis()
@@ -179,6 +170,6 @@ fn the_hub_with_the_real_engine() {
     let (mut hub, c) = start_hub(&home);
     let chats = c.chats().unwrap();
     assert_eq!(chats.as_array().unwrap().len(), 1);
-    unsafe { libc::kill(hub.id() as i32, libc::SIGTERM) };
+    common::log_out(&hub);
     hub.wait().unwrap();
 }

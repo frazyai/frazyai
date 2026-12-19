@@ -403,6 +403,24 @@ switching to Remote offers to erase the device's copy, and switching to Own copy
       the Mac with the new guard
     - **Not yet:** the real engine on Linux (part 3); the systemd service itself, a log-out and a restart (part 4);
       graphics memory, so the fit check counts on two thirds of ordinary memory there
+
+    **Part 2 results (2026-12-19): the hub runs on Windows.**
+    - **`crates/platform`** now has a `unix` and a `windows` half with the same modules; the hub and the engine call both
+      the same way. CI runs the tests on macOS, Linux and Windows for every change
+    - **The connection** is a named pipe. Every program can see pipe names and the first to take one has it, so the hub
+      makes a new random name each time and leaves it in `hub.sock`, a small private file in the data folder. The pipe
+      lets in only the user's account, from the same computer, and each end checks whose the other is
+    - **The engine:** no guard program there. The hub holds `llama-server` in a job object, and Windows ends it with the
+      hub, however the hub ends
+    - **Log-out:** Windows only tells programs that have a window, so the hub has one that is never shown. It gets about
+      five seconds; the draft of a reply is the safety net
+    - **The data** is in `%LOCALAPPDATA%\Frazy`. A folder that other users can read is closed to them; the system and the
+      computer's administrators can always read it
+    - **Checked:** 56 tests on Windows and 58 on the other two (the guard program's 5 are theirs; Windows has 3 more of its own).
+      All of them 20 times in a row on Windows, in the development and the release build, without a failure; and the real
+      engine on the Mac again, because the guard's code moved
+    - **Not yet:** the real engine on Windows (part 3); a real log-out and restart, starting at log-in, a normal account
+      without administrator rights (CI's has them), and graphics memory (part 4)
   - **Left for Step 4:** pairing, the network listener with encryption, and serving the screens to a phone
 - **Step 2 — Sync-ready storage:** schema change for device IDs, the change log and deletion records, on the current archive.
   No syncing yet. Useful on its own: the log makes "what changed since…" cheap.

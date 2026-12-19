@@ -15,5 +15,10 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-libc.workspace = true
 tempfile = "3"
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }

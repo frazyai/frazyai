@@ -3,8 +3,6 @@
 //! no model). The same flow against the real engine and model is in `real_engine.rs`.
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,6 +12,7 @@ use frazy_engine::engine::Client as EngineClient;
 use frazy_hub::client::Client;
 use frazy_hub::folder;
 use frazy_hub::hub::{self, Config, EngineSource, Hub, Timing};
+use frazy_platform::{files, ipc};
 use serde_json::{Value, json};
 
 const KEY: &str = "test-key";
@@ -132,7 +131,7 @@ fn start_in(dir: tempfile::TempDir, engine: EngineClient) -> TestHub {
 
 /// A request written by hand, for what the client never sends. Returns (status, body).
 fn raw(socket: &Path, request: &str) -> (u16, String) {
-    let mut c = UnixStream::connect(socket).unwrap();
+    let mut c = ipc::connect(socket).unwrap();
     c.write_all(request.as_bytes()).unwrap();
     let mut text = String::new();
     c.read_to_string(&mut text).unwrap();
@@ -312,7 +311,7 @@ fn an_app_that_goes_away_mid_reply_stops_it() {
     let t = start(engine);
     let id = t.client.create_chat(None).unwrap()["id"].as_i64().unwrap();
     let body = r#"{"content":"Write a long story."}"#;
-    let mut c = UnixStream::connect(t.hub.folder().socket()).unwrap();
+    let mut c = ipc::connect(&t.hub.folder().socket()).unwrap();
     write!(
         c,
         "POST /v1/chats/{id}/reply HTTP/1.1\r\nFrazy-Api: 1\r\nContent-Length: {}\r\n\r\n{body}",
@@ -446,8 +445,7 @@ fn one_hub_per_folder_and_the_socket_is_private() {
     let (engine, _) = fake_engine(1, Duration::ZERO);
     let t = start(engine.clone());
     let socket = t.hub.folder().socket();
-    let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    assert!(files::is_private(&socket).unwrap());
     let again = hub::bind(Config {
         folder: t.hub.folder().clone(),
         engine: EngineSource::Attached {
@@ -516,7 +514,7 @@ fn a_client_that_leaves_at_once_is_still_heard() {
     let (engine, _) = fake_engine(1, Duration::ZERO);
     let t = start(engine);
     for _ in 0..20 {
-        let mut c = UnixStream::connect(t.hub.folder().socket()).unwrap();
+        let mut c = ipc::connect(&t.hub.folder().socket()).unwrap();
         c.write_all(b"POST /v1/chats HTTP/1.1\r\nFrazy-Api: 1\r\n\r\n")
             .unwrap();
     }

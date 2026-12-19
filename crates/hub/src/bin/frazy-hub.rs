@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! `frazy-hub`: run the hub until SIGTERM or SIGINT.
+//! `frazy-hub`: run the hub until it's told to stop (through its API, by log-out, or with Ctrl-C).
 //!
 //!   frazy-hub [--data-folder PATH] [--engine-dir PATH] [--model FILE] [--ctx N] [--max-tokens N] [--for-window | --login-item]
 //!
@@ -11,6 +11,8 @@
 //! isn't started again; the reason is in `run/problem.txt`. Otherwise it exits 1, or 3 if another hub is running.
 //! The engine folder holds `llama-server`, its libraries and `frazy-engine-guard` (`trials/engine/stage.sh`
 //! builds one); the model defaults to FRAZY_MODEL.
+//! A release build has no terminal window on Windows, so there its messages are only in `run/hub.log`.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use std::path::PathBuf;
 
 use frazy_hub::folder;

@@ -1,23 +1,114 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! For `frazy-engine-guard`, which sits between the hub and `llama-server`: notice at once when either has ended,
-//! however it ended, or when the guard is asked to stop.
+//! No `llama-server` outlives the hub: a small program, `frazy-engine-guard`, sits between the two. It notices at once
+//! when either has ended, however it ended, or when it's asked to stop.
 //!
 //! macOS has no "stop when my parent dies" flag, so the guard waits on kqueue. Linux has one (`PR_SET_PDEATHSIG`), but
 //! it reacts to the end of the *thread* that started the process, and the hub starts the engine from a short-lived
 //! one. So there the guard waits too, on pidfds, and only uses the flag for `llama-server`, which it starts from its
 //! main thread: that covers the guard itself being killed.
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Child, Command, ExitCode};
+use std::time::{Duration, Instant};
+
+use super::process;
+
+/// The program to start `llama-server` through, from the engine's folder.
+pub const PROGRAM: Option<&str> = Some("frazy-engine-guard");
+
+/// Held by whoever started a process that must not outlive it. Here the guard program sees to that.
+pub struct Tied;
+
+pub fn tie(_child: &Child) -> std::io::Result<Tied> {
+    Ok(Tied)
+}
+
+const GRACE: Duration = Duration::from_secs(4);
+
+/// The whole `frazy-engine-guard` program:
+///
+///   frazy-engine-guard --parent PID --pidfile PATH -- /path/to/llama-server ARGS...
+///
+/// It starts the server, then waits for whichever comes first: the hub ending (for any reason, `kill -9` included), the
+/// server ending, or being asked to stop. When the hub or a request ends things, it asks the server to stop, and kills
+/// it after a grace period.
+pub fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let (mut parent, mut pidfile, mut rest) = (None::<u32>, None::<String>, None::<Vec<String>>);
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--parent" => {
+                parent = args.get(i + 1).and_then(|s| s.parse().ok());
+                i += 2;
+            }
+            "--pidfile" => {
+                pidfile = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--" => {
+                rest = Some(args[i + 1..].to_vec());
+                break;
+            }
+            other => {
+                eprintln!("frazy-engine-guard: unknown argument {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let (Some(parent), Some(rest)) = (parent, rest) else {
+        eprintln!("usage: frazy-engine-guard --parent PID [--pidfile PATH] -- SERVER ARGS...");
+        return ExitCode::from(2);
+    };
+    let Some((server, server_args)) = rest.split_first() else {
+        return ExitCode::from(2);
+    };
+
+    prepare();
+    let mut cmd = Command::new(server);
+    let mut child = match server_command(cmd.args(server_args)).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("frazy-engine-guard: cannot start {server}: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Some(p) = &pidfile {
+        let _ = std::fs::write(p, child.id().to_string());
+    }
+
+    let code = match wait(parent, child.id()) {
+        Event::ServerExited => {
+            let st = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+            ExitCode::from(st as u8)
+        }
+        Event::ParentExited | Event::AskedToStop => {
+            process::ask_to_stop(child.id());
+            let t0 = Instant::now();
+            while !matches!(child.try_wait(), Ok(Some(_))) {
+                if t0.elapsed() > GRACE {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            ExitCode::SUCCESS
+        }
+    };
+    if let Some(p) = &pidfile {
+        let _ = std::fs::remove_file(p);
+    }
+    code
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Event {
+enum Event {
     ParentExited,
     ServerExited,
     AskedToStop,
 }
 
 /// Call first: from here on, being asked to stop is an [`Event`] instead of the end of the guard.
-pub fn prepare() {
+fn prepare() {
     unsafe {
         // A blocked-signal mask is inherited across exec, and the hub blocks these.
         let mut set: libc::sigset_t = std::mem::zeroed();
@@ -36,7 +127,7 @@ pub fn prepare() {
 }
 
 /// Give the server ordinary signal handling back (what [`prepare`] did is inherited).
-pub fn server_command(command: &mut Command) -> &mut Command {
+fn server_command(command: &mut Command) -> &mut Command {
     use std::os::unix::process::CommandExt;
     unsafe {
         command.pre_exec(|| {
@@ -53,7 +144,7 @@ pub fn server_command(command: &mut Command) -> &mut Command {
 }
 
 /// Wait for whichever comes first. `parent` started this process, and this process started `server`.
-pub fn wait(parent: u32, server: u32) -> Event {
+fn wait(parent: u32, server: u32) -> Event {
     let (parent, server) = (parent as i32, server as i32);
     unsafe { wait_in_kernel(parent, server) }.unwrap_or_else(|| poll(parent, server))
 }

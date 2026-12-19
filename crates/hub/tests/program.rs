@@ -12,7 +12,7 @@ use frazy_hub::client::Client;
 use frazy_hub::folder;
 use frazy_hub::hub::{self, Config, EngineSource, Timing};
 use frazy_hub::launcher::{Launcher, Start, Status};
-use frazy_platform::ipc;
+use frazy_platform::{ipc, process};
 
 const HUB: &str = env!("CARGO_BIN_EXE_frazy-hub");
 const LONG: Duration = Duration::from_secs(20);
@@ -123,24 +123,23 @@ fn assert_cut_reply_is_saved(c: &Client, id: i64) {
     assert_eq!(messages[1]["model"], "stand-in");
 }
 
-fn signal(child: &Child, sig: i32) {
-    unsafe { libc::kill(child.id() as i32, sig) };
-}
-
 #[test]
 fn a_killed_hub_loses_no_reply() {
     let s = sandbox();
     let (mut hub, c) = s.hub(&[]);
     let (id, _) = slow_reply(&c);
     assert!(s.draft().exists());
+    let engine = common::engine_pid(&s.home());
+    assert!(common::engine_runs(engine));
     hub.kill().unwrap();
     hub.wait().unwrap();
+    wait("the engine to go too", || !common::engine_runs(engine));
     for _ in 0..2 {
         // Saved by the next hub, and not again by the one after it.
         let (mut hub, c) = s.hub(&[]);
         assert_cut_reply_is_saved(&c, id);
         assert!(!s.draft().exists());
-        signal(&hub, libc::SIGTERM);
+        common::log_out(&hub);
         assert!(hub.wait().unwrap().success());
     }
 }
@@ -152,9 +151,9 @@ fn log_out_mid_reply_saves_it_and_leaves_no_chat_text_behind() {
     let (id, _) = slow_reply(&c);
     c.search(SECRET, 5).unwrap();
     let t = Instant::now();
-    signal(&hub, libc::SIGTERM); // what macOS sends at log-out, 20 s before it kills
+    common::log_out(&hub); // macOS gives it 20 s, Windows about 5
     assert_eq!(hub.wait().unwrap().code(), Some(0));
-    assert!(t.elapsed() < Duration::from_secs(10));
+    assert!(t.elapsed() < Duration::from_secs(4));
     assert!(!s.home().join("hub.sock").exists() && !s.draft().exists());
     for f in std::fs::read_dir(s.run()).unwrap() {
         let path = f.unwrap().path();
@@ -164,7 +163,7 @@ fn log_out_mid_reply_saves_it_and_leaves_no_chat_text_behind() {
         }
     }
     let log = std::fs::read_to_string(s.run().join("hub.log")).unwrap();
-    assert!(log.contains("GET /v1/search 200") && log.contains("stopping (signal 15)"));
+    assert!(log.contains("GET /v1/search 200") && log.contains(common::LOGGED_OUT));
     let (_hub, c) = s.hub(&[]);
     assert_cut_reply_is_saved(&c, id);
 }
@@ -181,7 +180,7 @@ fn the_window_comes_back_after_a_hub_crash() {
     };
     let (id, _) = slow_reply(&c);
     let pid = hub_pid(&s.home());
-    unsafe { libc::kill(pid, libc::SIGKILL) };
+    process::kill(pid);
     assert!(matches!(next(), Status::Lost));
     let Status::Connected(c) = next() else {
         panic!("it starts another")
@@ -191,9 +190,9 @@ fn the_window_comes_back_after_a_hub_crash() {
 }
 
 /// The process that listens on the hub's socket.
-fn hub_pid(home: &Path) -> i32 {
+fn hub_pid(home: &Path) -> u32 {
     let conn = ipc::connect(&home.join("hub.sock")).unwrap();
-    ipc::peer(&conn).unwrap().pid.unwrap() as i32
+    ipc::peer(&conn).unwrap().pid.unwrap()
 }
 
 /// A hub of another version, in this process.
@@ -257,6 +256,9 @@ fn two_windows_at_once_share_one_hub() {
     for w in both {
         w.join().unwrap().unwrap();
     }
+    // The slower one's hub may still be starting. It ends by itself once it meets the other; stopping that first would
+    // let it take over, and stay for the 30 s that it waits for a window.
+    std::thread::sleep(Duration::from_millis(500));
 }
 
 #[test]

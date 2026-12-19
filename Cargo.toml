@@ -15,6 +15,7 @@ chatrecall-core = { git = "https://github.com/samfrazier/ChatRecall", tag = "v0.
 libc = "0.2.191"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
+windows-sys = "0.61.2"
 
 [profile.release]
 strip = true

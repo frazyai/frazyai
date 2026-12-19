@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The real `frazy-engine-guard`, with `sleep` as the server: the server ends whenever the guard's parent does, and
-//! only then.
+//! only then. Windows has no guard program (`frazy_platform::guard`).
+#![cfg(unix)]
 use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};

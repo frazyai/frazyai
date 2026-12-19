@@ -72,7 +72,6 @@ pub fn left_behind(runtime: &Path) -> Option<(Head, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn a_draft_is_private_and_reads_back_even_when_cut() {
@@ -86,8 +85,7 @@ mod tests {
         let mut d = Draft::start(dir.path(), &head).unwrap();
         d.add("Two lines\nand an é").unwrap();
         let file = path(dir.path());
-        let mode = fs::metadata(&file).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        assert!(files::is_private(&file).unwrap());
         let cut = fs::metadata(&file).unwrap().len() - 1; // half of the é
         File::options()
             .write(true)
