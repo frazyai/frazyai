@@ -3,7 +3,8 @@
 
 The app's backend ([ROADMAP → Step 1](../../ROADMAP.md)). One process owns the archive (through ChatRecall's core)
 and the model engine (`crates/engine`, the bundled `llama-server`), and answers the app on a socket file that only
-the user's account can open. The Mac window will be its client; so will the phone, in Step 4.
+the user's account can open (on Windows, a named pipe; see below). It runs on macOS, Windows and Linux. The app's
+window will be its client; so will the phone, in Step 4.
 
 ```sh
 trials/engine/stage.sh                      # once: the pinned llama-server + frazy-engine-guard
@@ -21,7 +22,7 @@ kill %1                                     # SIGTERM: stops the engine, removes
 
 **Where the data goes:** `--data-folder`, else `FRAZY_HOME`, else a sandbox (`$TMPDIR/frazy-dev/home`) in a
 development build. In a release build: `~/Library/Application Support/Frazy` on macOS, `~/.local/share/frazy` (or
-`$XDG_DATA_HOME/frazy`) on Linux. ChatRecall's own data folder (its
+`$XDG_DATA_HOME/frazy`) on Linux, `%LOCALAPPDATA%\Frazy` on Windows. ChatRecall's own data folder (its
 default one and the one its settings file names) is always refused. The folder holds `chatrecall.db`, `hub.sock`
 (mode 0600), `hub.lock` (one hub per folder) and `run/` (the engine's pidfile and log).
 
@@ -42,6 +43,10 @@ that macOS restarts it only after a crash. `run/hub.log` is its log.
 different version is refused (426) so an app and a hub of different versions never half-work together. Replies
 stream as Server-Sent Events. Only the user's own processes are answered (the socket's mode, plus a peer check).
 Logs hold the method, path and status only, never a search or chat text.
+
+**On Windows** `hub.sock` is a small private file that holds the random name of the hub's named pipe. The pipe lets in
+only the user's account, from the same computer, and each end checks whose the other is. There is no
+`frazy-engine-guard`: Windows itself ends `llama-server` with the hub (a job object).
 
 **Tests:** `cargo test` runs the API end to end with a stand-in engine. With the real engine and model:
 

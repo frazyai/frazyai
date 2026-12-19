@@ -256,6 +256,9 @@ fn two_windows_at_once_share_one_hub() {
     for w in both {
         w.join().unwrap().unwrap();
     }
+    // The slower one's hub may still be starting. It ends by itself once it meets the other; stopping that first would
+    // let it take over, and stay for the 30 s that it waits for a window.
+    std::thread::sleep(Duration::from_millis(500));
 }
 
 #[test]
