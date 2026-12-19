@@ -2,7 +2,7 @@
 
 **A private AI chat app that remembers, on your own devices.** · [frazy.ai](https://frazy.ai)
 
-Frazy runs local models on your Mac (and later your phone) and remembers your conversations, so a new chat can recall
+Frazy runs local models on your computer (the Mac first, then Windows and Linux, and later your phone) and remembers your conversations, so a new chat can recall
 an earlier one when you ask. Nothing leaves your devices: no cloud, no accounts, no telemetry.
 
 Its memory is [ChatRecall](https://github.com/samfrazier/ChatRecall), the open-source memory engine: one private,
