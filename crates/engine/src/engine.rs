@@ -177,6 +177,12 @@ impl Engine {
                 c
             }
         };
+        // llama-server also takes options from LLAMA_* variables, such as one that logs whole prompts.
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("LLAMA_") {
+                cmd.env_remove(name);
+            }
+        }
         cmd.stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);

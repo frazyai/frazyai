@@ -3,9 +3,10 @@
 //!
 //!   frazy-hub-client [--data-folder PATH] hello | chats | new [TITLE] | show ID | send ID TEXT | stop
 //!                    | search QUERY | delete ID | engine
-//!                    | settings [JSON] | window
+//!                    | settings [JSON] | window | app [JOB] [-- HUB ARGS] | stop-hub
 //!
-//! `settings` shows the settings, or changes the ones named, e.g. `settings '{"keep_running": true}'`. `window`
+//! `app` plays the app: it starts the `frazy-hub` beside it (or the Login Item JOB, e.g. `gui/501/ai.frazy.hub`) if
+//! none runs, replaces an older one, and connects again when the hub restarts. `settings` shows the settings, or changes the ones named, e.g. `settings '{"keep_running": true}'`. `window`
 //! plays the app's window until it's interrupted or the hub stops. `send` prints the reply as it streams. The data folder is found as the
 //! hub finds it.
 use std::io::Write;
@@ -13,11 +14,12 @@ use std::path::PathBuf;
 
 use frazy_hub::client::Client;
 use frazy_hub::folder;
+use frazy_hub::launcher::{Launcher, Start, Status};
 use serde_json::Value;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: frazy-hub-client [--data-folder PATH] hello | chats | new [TITLE] | show ID | send ID TEXT | stop | search QUERY | delete ID | engine | settings [JSON] | window"
+        "usage: frazy-hub-client [--data-folder PATH] hello | chats | new [TITLE] | show ID | send ID TEXT | stop | search QUERY | delete ID | engine | settings [JSON] | window | app [JOB] [-- HUB ARGS] | stop-hub"
     );
     std::process::exit(2)
 }
@@ -115,6 +117,31 @@ fn main() {
             w.wait_for_hub_to_stop();
             println!("the hub stopped");
         }),
+        Some("stop-hub") => c.stop_hub().map(|v| print(&v)),
+        Some("app") => {
+            let split = args.iter().position(|s| s == "--").unwrap_or(args.len());
+            let start = match args[1..split].first() {
+                Some(job) => Start::LoginItem { job: job.clone() },
+                None => Start::Program {
+                    hub: std::env::current_exe()
+                        .unwrap_or_default()
+                        .with_file_name("frazy-hub"),
+                    args: args.iter().skip(split + 1).map(Into::into).collect(),
+                },
+            };
+            Launcher::new(folder, start).stay_connected(|s| {
+                match s {
+                    Status::Connected(c) => println!(
+                        "connected to hub {}",
+                        c.version().unwrap_or_else(|e| e.to_string())
+                    ),
+                    Status::Lost => println!("lost the hub"),
+                    Status::Failed(e) => println!("failed: {e}"),
+                }
+                true
+            });
+            Ok(())
+        }
         _ => usage(),
     };
     if let Err(e) = result {

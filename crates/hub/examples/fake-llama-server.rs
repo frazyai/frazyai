@@ -7,12 +7,25 @@ use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
 fn main() {
+    // As the real guard does for llama-server: the hub blocks these signals, and a child inherits that.
+    unsafe {
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+    }
     let args: Vec<String> = std::env::args().collect();
     let value = |name: &str| {
         let i = args.iter().position(|a| a == name).expect(name);
         args[i + 1].clone()
     };
     let key = format!("authorization: bearer {}", value("--api-key"));
+    // The real guard stops llama-server when the hub dies; the tests' stand-in guard can't.
+    std::thread::spawn(|| {
+        while unsafe { libc::getppid() } != 1 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::process::exit(0);
+    });
     let listener = TcpListener::bind(format!("127.0.0.1:{}", value("--port"))).unwrap();
     for conn in listener.incoming().flatten() {
         let key = key.clone();

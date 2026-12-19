@@ -119,6 +119,8 @@ fn start_in(dir: tempfile::TempDir, engine: EngineClient) -> TestHub {
         },
         max_tokens: 64,
         for_window: false,
+        login_item: false,
+        version: hub::VERSION.into(),
         timing: Timing::default(),
     })
     .unwrap();
@@ -454,9 +456,11 @@ fn one_hub_per_folder_and_the_socket_is_private() {
         },
         max_tokens: 1,
         for_window: false,
+        login_item: false,
+        version: hub::VERSION.into(),
         timing: Timing::default(),
     });
-    assert!(again.err().unwrap().contains("another hub"));
+    assert!(again.err().unwrap().to_string().contains("another hub"));
     // The first one still answers.
     assert!(t.client.hello().is_ok());
     t.hub.shutdown();
@@ -477,4 +481,32 @@ fn a_hub_left_behind_doesnt_block_the_next_one() {
     std::fs::write(folder.socket(), b"").unwrap();
     let t = start_in(dir, engine);
     assert!(t.client.hello().is_ok());
+}
+
+#[test]
+fn a_chat_deleted_by_another_tool_mid_reply_stays_deleted() {
+    let (engine, _) = fake_engine(60, Duration::from_millis(10));
+    let t = start(engine);
+    let id = t.client.create_chat(None).unwrap()["id"].as_i64().unwrap();
+    let db = t.hub.folder().archive();
+    let draft = t.hub.folder().runtime().join("reply.draft");
+    let (mut deleted, mut had_draft) = (false, false);
+    let (event, data) = t
+        .client
+        .reply(id, "Which tomatoes grow well in pots?", |e, _| {
+            if e == "token" && !deleted {
+                // As ChatRecall's own command line would.
+                let other = chatrecall_core::Archive::open(&db.to_string_lossy()).unwrap();
+                deleted =
+                    chatrecall_core::archive::delete_conversation(&other, id, Some(1)).unwrap();
+                had_draft = draft.exists();
+            }
+        })
+        .unwrap();
+    assert!(deleted && had_draft);
+    assert_eq!(event, "error");
+    assert!(data["message"].as_str().unwrap().contains("deleted"));
+    assert!(!draft.exists(), "its text goes with it");
+    assert_eq!(t.client.chat(id).unwrap_err().status, 404);
+    assert_eq!(t.client.stop().unwrap()["stopped"], false);
 }

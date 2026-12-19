@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! When the engine unloads and when the hub stops by itself, with the engine started as the app starts it: a
 //! `llama-server` program, here a stand-in (`examples/fake-llama-server.rs`) behind a small stand-in guard.
-use std::os::unix::fs::{PermissionsExt, symlink};
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -39,24 +40,7 @@ fn timing(grace: Duration, idle: Duration) -> Timing {
 
 fn start(for_window: bool, timing: Timing) -> TestHub {
     let dir = tempfile::tempdir().unwrap();
-    let engine_dir = dir.path().join("engine");
-    std::fs::create_dir(&engine_dir).unwrap();
-    // Cargo puts examples in a folder next to the programs.
-    let fake =
-        Path::new(env!("CARGO_BIN_EXE_frazy-hub")).with_file_name("examples/fake-llama-server");
-    assert!(fake.is_file(), "cargo test builds {}", fake.display());
-    symlink(fake, engine_dir.join("llama-server")).unwrap();
-    // The real guard's command line: --parent PID --pidfile FILE -- SERVER ARGS
-    let guard = engine_dir.join("frazy-engine-guard");
-    std::fs::write(
-        &guard,
-        "#!/bin/sh\necho $$ > \"$4\"\nshift 5\nexec \"$@\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&guard, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let model = dir.path().join("stand-in.gguf");
-    std::fs::write(&model, b"").unwrap();
-
+    let (engine_dir, model) = common::stand_in_engine(dir.path());
     let home = dir.path().join("home");
     let running = hub::bind(Config {
         folder: folder::prepare(Some(&home), &[]).unwrap(),
@@ -67,6 +51,8 @@ fn start(for_window: bool, timing: Timing) -> TestHub {
         },
         max_tokens: 64,
         for_window,
+        login_item: false,
+        version: hub::VERSION.into(),
         timing,
     })
     .unwrap();
@@ -275,7 +261,9 @@ fn settings_are_checked_and_a_damaged_file_stops_the_hub() {
         },
         max_tokens: 1,
         for_window: false,
+        login_item: false,
+        version: hub::VERSION.into(),
         timing: Timing::default(),
     });
-    assert!(bound.err().unwrap().contains("damaged"));
+    assert!(bound.err().unwrap().to_string().contains("damaged"));
 }

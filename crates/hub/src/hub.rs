@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The hub: one process that owns the archive and the model engine, and answers the app on a socket file.
 //!
-//! API v1 (JSON; every request but `GET /v1/hello` carries `Frazy-Api: 1`):
+//! API v1 (JSON; every request but `GET /v1/hello` and `POST /v1/hub/stop` carries `Frazy-Api: 1`. Those two must work
+//! the same in every version: they are how an updated app finds and replaces an older hub):
 //!
 //! | Request | Answer |
 //! |---|---|
@@ -16,6 +17,7 @@
 //! | `GET /v1/window` | held open by the app for as long as its window is: one `ready` event, then nothing |
 //! | `GET /v1/settings` | the settings (`keep_running`, `engine_idle_minutes`) |
 //! | `PATCH /v1/settings` | changes the settings named in the body, and answers with all of them |
+//! | `POST /v1/hub/stop` | stops the hub in good order (a reply being written is saved as stopped) |
 //! | `GET /v1/engine` | `{"state"}`: `running`, `stopped`, or `changing` (starting or stopping) |
 //!
 //! **When the hub stops by itself:** once the last window has closed (or crashed: the system closes its
@@ -40,12 +42,21 @@ use frazy_engine::engine::{Client, Engine, EngineConfig};
 use frazy_engine::http::Canceller;
 use serde_json::{Value, json};
 
+use crate::draft::{self, Draft};
 use crate::folder::DataFolder;
 use crate::http::{self, Request};
 use crate::settings::{ChangeError, Settings};
+use crate::{log, starts};
 
 /// The API this hub speaks. The app and the hub refuse each other when they differ.
 pub const API_VERSION: u32 = 1;
+/// Of the app and the hub in it, which always come together. A release build can set it with FRAZY_VERSION.
+pub const VERSION: &str = match option_env!("FRAZY_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+/// How `frazy-hub` exits when another hub has the folder.
+pub const EXIT_ALREADY_RUNNING: i32 = 3;
 pub const API_HEADER: &str = "frazy-api";
 /// The source name of chats the app writes. Provisional: how ChatRecall's recall tools name it (their app
 /// filter and descriptions) is ChatRecall change 6, made in Step 3b.
@@ -70,6 +81,10 @@ pub struct Config {
     pub max_tokens: u32,
     /// Started by the app for its window: stop if no window connects within [`Timing::window_start`].
     pub for_window: bool,
+    /// Started by macOS as a Login Item: give up after [`starts::MAX_CRASHES`] crashes in a row.
+    pub login_item: bool,
+    /// [`VERSION`], except in tests.
+    pub version: String,
     pub timing: Timing,
 }
 
@@ -150,6 +165,25 @@ impl Drop for Window<'_> {
     }
 }
 
+/// Why a hub couldn't start.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BindError {
+    AlreadyRunning(PathBuf),
+    /// Starting again won't help; also left in `run/problem.txt`.
+    Problem(String),
+}
+
+impl std::fmt::Display for BindError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BindError::AlreadyRunning(folder) => {
+                write!(f, "another hub is already running for {}", folder.display())
+            }
+            BindError::Problem(p) => write!(f, "{p}"),
+        }
+    }
+}
+
 /// A bound hub: holds the folder's single-instance lock for as long as it lives.
 pub struct Running {
     listener: UnixListener,
@@ -176,7 +210,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Take the folder's single-instance lock, open the archive and bind the socket (readable only by its owner).
-pub fn bind(config: Config) -> Result<Running, String> {
+pub fn bind(config: Config) -> Result<Running, BindError> {
     let folder = config.folder.clone();
     let lock_file = File::options()
         .read(true)
@@ -184,13 +218,43 @@ pub fn bind(config: Config) -> Result<Running, String> {
         .create(true)
         .truncate(false)
         .open(folder.lock())
-        .map_err(|e| format!("can't open the hub's lock file: {e}"))?;
-    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(format!(
-            "another hub is already running for {}",
-            folder.path.display()
-        ));
+        .map_err(|e| BindError::Problem(format!("can't open the hub's lock file: {e}")))?;
+    let patience = Instant::now() + Duration::from_secs(5);
+    while unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        // With no socket, the other hub is on its way out (or only just starting): see which.
+        if folder.socket().exists() || Instant::now() > patience {
+            return Err(BindError::AlreadyRunning(folder.path));
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
+    // The folder is this hub's now, so is its record of problems and crashes.
+    let runtime = folder.runtime();
+    let crashes = starts::begin(&runtime, now_ms());
+    if crashes > 0 {
+        log::write(&format!("the last hub crashed ({crashes} in a row)"));
+    }
+    let opened = if config.login_item && crashes >= starts::MAX_CRASHES {
+        Err(format!(
+            "Frazy's background hub crashed {crashes} times in a row, so it was stopped. Open Frazy to try again."
+        ))
+    } else {
+        open(config, lock_file)
+    };
+    match opened {
+        Ok(running) => {
+            starts::clear_problem(&runtime);
+            Ok(running)
+        }
+        Err(p) => {
+            starts::set_problem(&runtime, &p);
+            starts::end(&runtime);
+            Err(BindError::Problem(p))
+        }
+    }
+}
+
+fn open(config: Config, lock_file: File) -> Result<Running, String> {
+    let folder = config.folder.clone();
     let settings = Settings::load(&folder.path)?;
     let archive = Archive::open(&folder.archive().to_string_lossy())
         .map_err(|e| format!("can't open the archive: {e}"))?;
@@ -209,7 +273,7 @@ pub fn bind(config: Config) -> Result<Running, String> {
             .then(|| Instant::now() + config.timing.window_start),
         ..Default::default()
     };
-    Ok(Running {
+    let running = Running {
         listener,
         hub: Arc::new(Hub {
             config,
@@ -222,7 +286,12 @@ pub fn bind(config: Config) -> Result<Running, String> {
             shutting_down: AtomicBool::new(false),
         }),
         _lock: lock_file,
-    })
+    };
+    if let Err((_, e)) = running.hub.recover_draft(&lock(&running.hub.archive)) {
+        // Kept for the next try; the rest of the app works without it.
+        log::write(&format!("a cut-off reply couldn't be saved: {e}"));
+    }
+    Ok(running)
 }
 
 impl Running {
@@ -252,6 +321,17 @@ fn peer_uid(conn: &UnixStream) -> Option<libc::uid_t> {
     let (mut uid, mut gid) = (0, 0);
     let ok = unsafe { libc::getpeereid(conn.as_raw_fd(), &mut uid, &mut gid) } == 0;
     ok.then_some(uid)
+}
+
+fn is_hub_stop(path: &str) -> bool {
+    path.trim_end_matches('/') == "/v1/hub/stop"
+}
+
+fn stopped_mark() -> Json {
+    Json::Object(vec![(
+        "frazy".into(),
+        Json::Object(vec![("stopped".into(), Json::Bool(true))]),
+    )])
 }
 
 fn title_from(text: &str) -> Option<String> {
@@ -319,6 +399,7 @@ impl Hub {
         let socket = self.config.folder.socket();
         let _ = UnixStream::connect(&socket);
         let _ = std::fs::remove_file(&socket);
+        starts::end(&self.config.folder.runtime());
         self.update_life(|l| l.stopped = true);
     }
 
@@ -353,7 +434,7 @@ impl Hub {
             let now = Instant::now();
             if stop_at.is_some_and(|t| t <= now) {
                 drop(life);
-                eprintln!("frazy-hub: stopping (no window is open)");
+                log::write("stopping (no window is open)");
                 return self.shutdown();
             }
             if unload_at.is_some_and(|t| t <= now) {
@@ -388,7 +469,7 @@ impl Hub {
         drop(reply);
         if let Some(mut e) = slot.take() {
             let _ = e.stop(Duration::from_secs(5));
-            eprintln!("frazy-hub: engine unloaded (idle)");
+            log::write("engine unloaded (idle)");
         }
     }
 
@@ -468,7 +549,17 @@ impl Hub {
                 status
             }
         };
-        eprintln!("frazy-hub: {} {} {status}", req.method, req.path);
+        // A path that isn't one of the hub's could hold anything.
+        let path = if status == 404 || status == 426 {
+            "(unknown)"
+        } else {
+            &req.path
+        };
+        log::write(&format!("{} {path} {status}", req.method));
+        if status == 200 && req.method == "POST" && is_hub_stop(&req.path) {
+            drop(conn); // answered
+            self.shutdown();
+        }
     }
 
     fn route(&self, conn: &mut UnixStream, req: &Request) -> Result<Option<(u16, Value)>, Fail> {
@@ -476,6 +567,9 @@ impl Hub {
         let m = req.method.as_str();
         if parts == ["", "v1", "hello"] && m == "GET" {
             return self.hello().map(|v| Some((200, v)));
+        }
+        if is_hub_stop(&req.path) && m == "POST" {
+            return Ok(Some((200, json!({ "stopping": true }))));
         }
         match req.header(API_HEADER) {
             Some(v) if v == API_VERSION.to_string() => {}
@@ -534,7 +628,7 @@ impl Hub {
                 ok(self.change_settings(&req.json().map_err(|e| (400, e))?)?)
             }
             ("GET", ["", "v1", "engine"]) => ok(json!({ "state": self.engine_state() })),
-            (_, ["", "v1", "window" | "settings" | "engine"])
+            (_, ["", "v1", "hub", "stop"] | ["", "v1", "window" | "settings" | "engine"])
             | (_, ["", "v1", "chats"] | ["", "v1", "chats", _] | ["", "v1", "chats", _, "reply"])
             | (_, ["", "v1", "reply", "stop"] | ["", "v1", "search"] | ["", "v1", "hello"]) => {
                 Err((405, format!("{m} isn't used on {}", req.path)))
@@ -547,7 +641,7 @@ impl Hub {
         let schema = lock(&self.archive).schema_version().map_err(internal)?;
         Ok(json!({
             "service": "frazy-hub",
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": self.config.version,
             "api": API_VERSION,
             "schema": schema,
         }))
@@ -741,11 +835,38 @@ impl Hub {
                 ));
             }
             let claimed = self.claim_reply(id)?;
+            self.recover_draft(&a)?; // one that couldn't be saved before, ahead of writing the next
             self.append(&a, &conv, "user", text, None, Json::empty_object())?;
             (archive::messages(&a, id, false).map_err(internal)?, claimed)
         };
         let user_message_id = history.last().map(|m| m.id);
         self.stream_reply(out, id, &history, user_message_id)
+    }
+
+    /// Save a reply that a crash cut off, as a stopped one. Nothing to do if its chat has been deleted since, or if it
+    /// was saved after all just before the crash.
+    fn recover_draft(&self, a: &Archive) -> Result<(), Fail> {
+        let runtime = self.config.folder.runtime();
+        let Some((head, text)) = draft::left_behind(&runtime) else {
+            return Ok(());
+        };
+        if let Some(conv) = archive::get_conversation_by_id(a, head.chat_id).map_err(internal)? {
+            let last = archive::messages(a, conv.id, false).map_err(internal)?;
+            let unanswered = last.last().is_some_and(|m| m.id == head.user_message_id);
+            if unanswered && !text.is_empty() {
+                self.append(
+                    a,
+                    &conv,
+                    "assistant",
+                    &text,
+                    Some(head.model),
+                    stopped_mark(),
+                )?;
+                log::write(&format!("saved the cut-off reply in chat {}", conv.id));
+            }
+        }
+        draft::remove(&runtime);
+        Ok(())
     }
 
     fn claim_reply(&self, chat_id: i64) -> Result<ReplySlot<'_>, Fail> {
@@ -817,11 +938,25 @@ impl Hub {
             }
         }
         let (mut reply, mut finished, mut tps, mut failed) = (String::new(), false, 0.0, None);
+        let runtime = self.config.folder.runtime();
+        let mut draft: Option<Draft> = None;
         while let Some(d) = stream.next_delta() {
             match d {
                 Ok(d) => {
                     if !d.content.is_empty() {
                         reply.push_str(&d.content);
+                        // Without a draft (a full disk, say) the reply still works; it's only less safe.
+                        if draft.is_none() {
+                            let head = draft::Head {
+                                chat_id: id,
+                                user_message_id: user_message_id.unwrap_or_default(),
+                                model: model_name.clone(),
+                            };
+                            draft = Draft::start(&runtime, &head).ok();
+                        }
+                        if let Some(f) = draft.as_mut() {
+                            let _ = f.add(&d.content);
+                        }
                         if !client_gone && send(out, "token", json!({ "text": d.content })).is_err()
                         {
                             // The app went away mid-reply: stop writing, keep what was written.
@@ -844,18 +979,25 @@ impl Hub {
         let mut message_id = None;
         if !reply.is_empty() {
             let metadata = if stopped {
-                Json::Object(vec![(
-                    "frazy".into(),
-                    Json::Object(vec![("stopped".into(), Json::Bool(true))]),
-                )])
+                stopped_mark()
             } else {
                 Json::empty_object()
             };
             let a = lock(&self.archive);
-            // The chat can't have been deleted meanwhile: deleting waits for the reply.
-            let conv = self.find(&a, id)?;
-            message_id =
-                Some(self.append(&a, &conv, "assistant", &reply, Some(model_name), metadata)?);
+            let saved = self.find(&a, id).and_then(|conv| {
+                self.append(&a, &conv, "assistant", &reply, Some(model_name), metadata)
+            });
+            drop(draft);
+            match saved {
+                Ok(m) => message_id = Some(m),
+                // Not deleted by this hub (that waits for the reply), but ChatRecall's own tools can.
+                Err((404, _)) => failed = Some("this chat was deleted meanwhile".into()),
+                Err((_, e)) => failed = Some(format!("the reply couldn't be saved: {e}")),
+            }
+            // Saved, or its chat is gone. One that couldn't be saved stays, to be tried again.
+            if message_id.is_some() || self.find(&a, id).is_err_and(|e| e.0 == 404) {
+                draft::remove(&runtime);
+            }
         }
         if let Some(e) = failed {
             let _ = send(
