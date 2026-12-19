@@ -113,6 +113,17 @@ impl Client {
         Ok(v)
     }
 
+    /// The hub's version, whatever API it speaks.
+    pub fn version(&self) -> Result<String> {
+        let v = self.json("GET", "/v1/hello", None)?;
+        Ok(v["version"].as_str().unwrap_or_default().to_string())
+    }
+
+    /// Ask the hub to stop in good order, whatever API it speaks. It answers before it has stopped.
+    pub fn stop_hub(&self) -> Result<Value> {
+        self.json("POST", "/v1/hub/stop", None)
+    }
+
     pub fn chats(&self) -> Result<Value> {
         self.json("GET", "/v1/chats", None)
     }

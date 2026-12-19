@@ -316,12 +316,40 @@ switching to Remote offers to erase the device's copy, and switching to Own copy
         engine folder already work without arguments; the model has to come from the settings (3d)
       - The registration stays after the hub stops itself, so turning the setting off must also unregister
       - Unregistering stops the hub at once, even under an open window: the app then starts its own
-      - Not tried yet, but expected from the code: registering while a hub the app started is still running gives
-        launchd one that fails ("another hub is already running") and is retried. Stop the first one before registering
-      - Still to check: a Developer ID signed, notarized app, and an app update (1c); a log-out and restart (1d)
+      - Registering while a hub the app started is still running gives launchd one that can't run. Since 1c it ends
+        quietly instead of being retried, but the app should still stop its own hub first
+      - Still to check: a Developer ID signed, notarized app; a log-out and restart (1d)
   - **1c — Staying safe and clean:** macOS restarts the hub after a crash; it stops cleanly at log-out; an app update
     replaces the old hub; the window reconnects if the hub restarts; logs never hold chat text. ChatRecall's CLI and MCP
     server can still open the same archive (the core's locks handle it)
+
+    **1c results (2026-12-19): done.**
+    - **A crash loses no reply:** the reply being written is also kept in `run/reply.draft` (readable only by its owner)
+      and removed once it's saved. After a crash the next hub saves it as a stopped reply, once. If its chat has been
+      deleted meanwhile, also by ChatRecall's own tools, the draft goes too. It's handed to the system as it is
+      written, so it survives the hub being killed; a power cut can still lose the last moments
+    - **The app's side (`launcher.rs`):** finds the hub, starts one if none runs (the program itself, or the Login Item
+      through launchd), and connects again when it goes away; after more than 5 losses in a minute it shows a problem
+      instead
+    - **Updates:** a newer app asks an older hub to stop (a reply being written is saved as stopped) and starts its own.
+      An older app leaves a newer hub alone and asks for a restart. `GET /v1/hello` and `POST /v1/hub/stop` work without
+      the API header and must stay the same in every version. A release sets its version with `FRAZY_VERSION`
+    - **No endless restarts:** with `--login-item` a hub that can't start, or that finds 5 crashes in a row before it,
+      exits 0, so macOS leaves it stopped; the reason is in `run/problem.txt` and the app shows it. Opening the app
+      tries again
+    - **Logs:** `run/hub.log`, at most 512 KB plus one older file: method, path and status, never searches, titles or
+      text; a panic is logged by its place in the code only. The engine's log holds timings only, and `LLAMA_*`
+      variables (one of them logs prompts) are no longer passed on to it. It starts over with each engine start
+    - **Checked:** 14 new tests in CI, 9 of them on the `frazy-hub` program itself. By hand with the real engine: 12
+      deletes, 12 lists and 12 searches by ChatRecall's command line, and a call to its MCP server, while a reply was
+      being written to the same archive: none failed, and the integrity check was clean
+    - **Checked under launchd** (`trials/login-item/try-update.sh`, a signed test app): the app replaced in place during a
+      reply (the new hub took over, the cut reply was saved, no need to register again); a hub killed with the window
+      open; the log-out signal during a reply (saved, exit 0); damaged settings; and 5 crashes in a row, after which
+      macOS didn't start it again
+    - **Found by that check, and fixed:** asked to start the hub while the old one's process is still ending, launchd
+      does nothing and reports no error. The app now asks again until the hub answers
+    - **Still open:** an update of a notarized app (the step before the beta); a real log-out and restart (1d)
   - **1d — The hub check** (Phase 6 Step F): runs with the window closed, survives a log-out and a restart, saves
     nothing twice, the engine really unloads when idle, no stray processes; idle CPU and memory measured
   - **Left for Step 4:** pairing, the network listener with encryption, and serving the screens to a phone

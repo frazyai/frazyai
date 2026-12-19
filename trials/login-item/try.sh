@@ -4,11 +4,10 @@
 # Run build.sh first. Uses a sandbox data folder only.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
-repo=$(cd "$here/../.." && pwd)
 item="$here/build/Frazy Login Item Trial.app/Contents/MacOS/login-item-trial"
 job="gui/$(id -u)/ai.frazy.trial.login-item.hub"
 home="${TMPDIR%/}/frazy-login-item-trial/home"
-c() { "$repo/target/release/frazy-hub-client" --data-folder "$home" "$@"; }
+c() { "$here/build/frazy-hub-client" --data-folder "$home" "$@"; }
 pid() { launchctl print "$job" 2>/dev/null | awk '/^\tpid = /{print $3}'; }
 now() { perl -MTime::HiRes=time -e 'printf "%.2f", time'; }
 since() { perl -e "printf '%.1f s', $(now) - $1"; }
@@ -20,7 +19,7 @@ no_engine() { ! kill -0 "$engine"; }
 open_and_close_window() { # plays the app's window, then crashes it
   rm -f "$home/../window" # or the last window's output would pass for this one's
   # Not through c(): $! would be the function's subshell, and killing that leaves the client connected.
-  "$repo/target/release/frazy-hub-client" --data-folder "$home" window > "$home/../window" & local w=$!
+  "$here/build/frazy-hub-client" --data-folder "$home" window > "$home/../window" & local w=$!
   until_ok grep -q open "$home/../window"; kill -9 $w; wait $w 2>/dev/null
   pgrep -qf "frazy-hub-client .* window" && echo "A WINDOW CLIENT IS STILL THERE"
 }
