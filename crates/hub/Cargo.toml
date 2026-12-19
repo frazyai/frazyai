@@ -10,9 +10,10 @@ publish.workspace = true
 [dependencies]
 chatrecall-core.workspace = true
 frazy-engine = { path = "../engine" }
-libc.workspace = true
+frazy-platform = { path = "../platform" }
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+libc.workspace = true
 tempfile = "3"

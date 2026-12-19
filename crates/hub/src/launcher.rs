@@ -6,11 +6,12 @@
 //! it asks to be restarted instead.
 use std::cmp::Ordering;
 use std::ffi::OsString;
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+use frazy_platform::{process, service};
 
 use crate::client::Client;
 use crate::folder::DataFolder;
@@ -20,7 +21,8 @@ use crate::starts;
 pub enum Start {
     /// Run this `frazy-hub` for as long as the window is open. `args` go before `--data-folder` and `--for-window`.
     Program { hub: PathBuf, args: Vec<OsString> },
-    /// Have launchd start the hub that is registered as a Login Item, e.g. `gui/501/ai.frazy.hub`.
+    /// Have the system start the hub that it runs at log-in: a launchd job, e.g. `gui/501/ai.frazy.hub`, or a systemd
+    /// unit, e.g. `frazy-hub.service`.
     LoginItem { job: String },
 }
 
@@ -47,7 +49,7 @@ pub enum Status {
 /// Losing the hub more often than this within [`LOSS_WINDOW`] is a problem to show, not to retry.
 const MAX_LOSSES: usize = 5;
 const LOSS_WINDOW: Duration = Duration::from_secs(60);
-const ASK_LAUNCHD_AGAIN: Duration = Duration::from_millis(500);
+const ASK_SYSTEM_AGAIN: Duration = Duration::from_millis(500);
 
 impl Launcher {
     pub fn new(folder: DataFolder, start: Start) -> Launcher {
@@ -65,7 +67,7 @@ impl Launcher {
         let mut deadline = Instant::now() + self.patience;
         let mut started: Option<mpsc::Receiver<Option<i32>>> = None;
         let (mut asked_to_stop, mut exited) = (false, false);
-        let mut asked_launchd = Instant::now();
+        let mut asked_system = Instant::now();
         loop {
             match client.version() {
                 Ok(theirs) => match compare(&theirs, &self.version) {
@@ -91,16 +93,16 @@ impl Launcher {
                 Err(_) if started.is_none() => {
                     starts::clear_problem(&self.folder.runtime());
                     started = Some(self.start()?);
-                    asked_launchd = Instant::now();
+                    asked_system = Instant::now();
                 }
-                // While the old hub's process is still ending, launchd takes it for running and starts nothing, with
+                // While the old hub's process is still ending, the system takes it for running and starts nothing, with
                 // no error. Asking again does no harm if the new one is on its way.
                 Err(_)
                     if matches!(self.start, Start::LoginItem { .. })
-                        && asked_launchd.elapsed() > ASK_LAUNCHD_AGAIN =>
+                        && asked_system.elapsed() > ASK_SYSTEM_AGAIN =>
                 {
                     self.start()?;
-                    asked_launchd = Instant::now();
+                    asked_system = Instant::now();
                 }
                 Err(_) => {}
             }
@@ -170,16 +172,16 @@ impl Launcher {
         let (tx, rx) = mpsc::channel();
         match &self.start {
             Start::Program { hub, args } => {
-                let mut child = Command::new(hub)
+                let mut command = Command::new(hub);
+                command
                     .args(args)
                     .arg("--data-folder")
                     .arg(&self.folder.path)
                     .arg("--for-window")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    // Its own process group: what stops the app from a terminal doesn't stop the hub mid-save.
-                    .process_group(0)
+                    .stderr(Stdio::null());
+                let mut child = process::apart(&mut command)
                     .spawn()
                     .map_err(|e| format!("can't start {}: {e}", hub.display()))?;
                 std::thread::spawn(move || {
@@ -188,16 +190,7 @@ impl Launcher {
                 });
             }
             Start::LoginItem { job } => {
-                let out = Command::new("/bin/launchctl")
-                    .args(["kickstart", job])
-                    .output()
-                    .map_err(|e| format!("can't run launchctl: {e}"))?;
-                if !out.status.success() {
-                    return Err(format!(
-                        "macOS couldn't start Frazy's Login Item: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ));
-                }
+                service::start(job)?;
             }
         }
         Ok(rx)

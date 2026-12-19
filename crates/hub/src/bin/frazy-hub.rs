@@ -4,11 +4,11 @@
 //!   frazy-hub [--data-folder PATH] [--engine-dir PATH] [--model FILE] [--ctx N] [--max-tokens N] [--for-window | --login-item]
 //!
 //! The data folder defaults to FRAZY_HOME, else a sandbox under the temp folder in a development build
-//! (`~/Library/Application Support/Frazy` in a release build). ChatRecall's own folder is always refused.
+//! (the user's own folder for app data in a release build, e.g. `~/Library/Application Support/Frazy`). ChatRecall's own folder is always refused.
 //! With `--for-window` (how the app starts it) the hub stops if no window connects within 30 seconds. Once a
 //! window has been open, closing the last one stops the hub, unless the `keep_running` setting is on.
-//! With `--login-item` (how macOS starts it) it exits 0 when it can't start, or has crashed too often, so that macOS
-//! doesn't start it again; the reason is in `run/problem.txt`. Otherwise it exits 1, or 3 if another hub is running.
+//! With `--login-item` (how the system starts it) it exits 0 when it can't start, or has crashed too often, so that it
+//! isn't started again; the reason is in `run/problem.txt`. Otherwise it exits 1, or 3 if another hub is running.
 //! The engine folder holds `llama-server`, its libraries and `frazy-engine-guard` (`trials/engine/stage.sh`
 //! builds one); the model defaults to FRAZY_MODEL.
 use std::path::PathBuf;
@@ -16,6 +16,8 @@ use std::path::PathBuf;
 use frazy_hub::folder;
 use frazy_hub::hub::{self, BindError, Config, EngineSource};
 use frazy_hub::log;
+use frazy_platform::files;
+use frazy_platform::process::StopRequests;
 
 fn usage() -> ! {
     eprintln!(
@@ -59,7 +61,7 @@ fn main() {
         std::process::exit(if login_item { 0 } else { code })
     };
     // Everything the hub writes is the user's alone.
-    unsafe { libc::umask(0o077) };
+    files::make_everything_private();
     let folder = folder::prepare(data.as_deref(), &folder::chatrecall_folders())
         .unwrap_or_else(|e| fail(&e, 1));
     log::start(&folder.runtime());
@@ -69,16 +71,8 @@ fn main() {
         ctx,
     };
 
-    // Block the stop signals in every thread (threads inherit this), and wait for them on one thread. The
-    // engine's guard clears the mask again before it starts llama-server.
-    let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::sigemptyset(&mut set);
-        for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            libc::sigaddset(&mut set, s);
-        }
-        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
-    }
+    // Before any thread starts. The engine's guard undoes this for llama-server.
+    let stop = StopRequests::take_over();
 
     let running = hub::bind(Config {
         folder,
@@ -96,9 +90,8 @@ fn main() {
     let h = running.hub();
     log::write(&format!("version {} started", hub::VERSION));
     std::thread::spawn(move || {
-        let mut sig = 0;
-        unsafe { libc::sigwait(&set, &mut sig) };
-        log::write(&format!("stopping (signal {sig})"));
+        let why = stop.wait();
+        log::write(&format!("stopping ({why})"));
         h.shutdown();
         std::process::exit(0);
     });

@@ -510,3 +510,17 @@ fn a_chat_deleted_by_another_tool_mid_reply_stays_deleted() {
     assert_eq!(t.client.chat(id).unwrap_err().status, 404);
     assert_eq!(t.client.stop().unwrap()["stopped"], false);
 }
+
+#[test]
+fn a_client_that_leaves_at_once_is_still_heard() {
+    let (engine, _) = fake_engine(1, Duration::ZERO);
+    let t = start(engine);
+    for _ in 0..20 {
+        let mut c = UnixStream::connect(t.hub.folder().socket()).unwrap();
+        c.write_all(b"POST /v1/chats HTTP/1.1\r\nFrazy-Api: 1\r\n\r\n")
+            .unwrap();
+    }
+    wait_until("all 20 chats", || {
+        t.client.chats().unwrap().as_array().unwrap().len() == 20
+    });
+}

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Start, stream from, cancel and stop the bundled `llama-server`.
 use crate::http::{self, Canceller, Response};
+use frazy_platform::{process, random_hex};
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -239,7 +240,7 @@ impl Engine {
     }
 
     /// The pid of `llama-server` itself (not the guard).
-    pub fn server_pid(&self) -> Option<i32> {
+    pub fn server_pid(&self) -> Option<u32> {
         read_pid(&self.runtime_dir)
     }
 
@@ -262,7 +263,7 @@ impl Engine {
         !self.stopped && matches!(self.child.try_wait(), Ok(None))
     }
 
-    /// Stop politely (SIGTERM), then force after `grace`. Returns how long it took.
+    /// Stop politely, then force after `grace`. Returns how long it took.
     pub fn stop(&mut self, grace: Duration) -> io::Result<Duration> {
         let t0 = Instant::now();
         if self.stopped {
@@ -274,7 +275,7 @@ impl Engine {
             let _ = fs::remove_file(self.runtime_dir.join(PIDFILE));
             return Ok(t0.elapsed());
         }
-        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        process::ask_to_stop(self.child.id());
         while t0.elapsed() < grace {
             if self.child.try_wait()?.is_some() {
                 let _ = fs::remove_file(self.runtime_dir.join(PIDFILE));
@@ -362,14 +363,14 @@ impl Drop for Engine {
 
 fn kill_tree(child: &mut Child, runtime_dir: &Path) {
     if let Some(pid) = read_pid(runtime_dir) {
-        unsafe { libc::kill(pid, libc::SIGKILL) };
+        process::kill(pid);
     }
     let _ = child.kill();
     let _ = child.wait();
     let _ = fs::remove_file(runtime_dir.join(PIDFILE));
 }
 
-fn read_pid(runtime_dir: &Path) -> Option<i32> {
+fn read_pid(runtime_dir: &Path) -> Option<u32> {
     fs::read_to_string(runtime_dir.join(PIDFILE))
         .ok()?
         .trim()
@@ -379,16 +380,11 @@ fn read_pid(runtime_dir: &Path) -> Option<i32> {
 
 /// If an earlier run left a `llama-server` behind (e.g. the guard itself was killed), kill it.
 /// The process name is checked first so a reused pid is never touched.
-pub fn sweep_stale(runtime_dir: &Path) -> Option<i32> {
+pub fn sweep_stale(runtime_dir: &Path) -> Option<u32> {
     let pid = read_pid(runtime_dir)?;
     let _ = fs::remove_file(runtime_dir.join(PIDFILE));
-    let out = Command::new("ps")
-        .args(["-o", "comm=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    let name = String::from_utf8_lossy(&out.stdout);
-    if name.trim().ends_with("llama-server") {
-        unsafe { libc::kill(pid, libc::SIGKILL) };
+    if process::is_running(pid, "llama-server") {
+        process::kill(pid);
         return Some(pid);
     }
     None
@@ -396,12 +392,6 @@ pub fn sweep_stale(runtime_dir: &Path) -> Option<i32> {
 
 fn free_port() -> io::Result<u16> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
-}
-
-fn random_hex(n: usize) -> io::Result<String> {
-    let mut b = vec![0u8; n];
-    fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
-    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 pub fn log_tail(runtime_dir: &Path, lines: usize) -> String {

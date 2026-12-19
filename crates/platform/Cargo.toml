@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "frazy-platform"
+description = "Everything that differs between macOS and Linux (Windows to come), so nothing else in Frazy has to know"
+edition = "2024"
+license.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

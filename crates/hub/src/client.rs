@@ -2,9 +2,9 @@
 //! A client for the hub's socket: what the Mac window's Rust side will use, and what the tests and the
 //! `frazy-hub-client` tool use now. Answers are JSON values, as the hub sends them.
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
+use frazy_platform::ipc::{self, Stream};
 use serde_json::{Value, json};
 
 use crate::http::percent_encode;
@@ -47,7 +47,7 @@ fn io_err(e: impl std::fmt::Display) -> Error {
 /// One answer: status, then the body, still to be read.
 struct Answer {
     status: u16,
-    body: BufReader<UnixStream>,
+    body: BufReader<Stream>,
 }
 
 impl Client {
@@ -58,7 +58,7 @@ impl Client {
     }
 
     fn send(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Answer> {
-        let mut conn = UnixStream::connect(&self.socket).map_err(io_err)?;
+        let mut conn = ipc::connect(&self.socket).map_err(io_err)?;
         let body = body.map(Value::to_string).unwrap_or_default();
         write!(
             conn,
@@ -224,7 +224,7 @@ impl Client {
 
 /// An open window, as the hub sees it. Dropping it (or the process ending in any way) closes it.
 pub struct Window {
-    conn: BufReader<UnixStream>,
+    conn: BufReader<Stream>,
 }
 
 impl Window {

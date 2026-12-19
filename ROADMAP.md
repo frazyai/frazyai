@@ -385,6 +385,24 @@ switching to Remote offers to erase the device's copy, and switching to Own copy
     **Done when:** the hub's tests pass on macOS, Windows and Linux in CI on every change, with the stand-in engine, and
     the real engine with the small model answers on each of them at least on the CPU. Not covered by CI, and said so:
     real graphics cards, and a real log-out and restart on Windows and Linux
+
+    **Planned 2026-12-19, in four parts:** (1) the platform layer and Linux; (2) Windows; (3) the real engine on all three;
+    (4) the owner's machines: a Linux laptop without a graphics card, and a PC with an RTX 4070
+
+    **Part 1 results (2026-12-19): the hub runs on Linux.**
+    - **`crates/platform`** holds everything that depends on the system; `scripts/check-platform.sh` fails CI if such code
+      appears in the engine or the hub. CI runs all tests on macOS and Linux (34 s on Linux), also for a pushed `ci/...`
+      branch, to try something on every system before there is a pull request
+    - **On Linux:** the same private socket (mode 0600, same user only), the same folder lock and log-out handling; data in
+      `$XDG_DATA_HOME/frazy` or `~/.local/share/frazy`; memory from `/proc/meminfo`. The app starts the hub's service
+      through systemd
+    - **The engine guard** waits on pidfds (Linux 5.3 and later; older ones are looked at five times a second). Linux's
+      "stop when my parent dies" flag can't be used for the guard: it reacts to the end of the thread that started it,
+      and the hub's is short-lived. It is used for `llama-server`, so there even a killed guard leaves no engine behind
+    - **Checked:** 58 tests on both systems, the same ones, among them 5 new ones for the real guard, and the real engine on
+      the Mac with the new guard
+    - **Not yet:** the real engine on Linux (part 3); the systemd service itself, a log-out and a restart (part 4);
+      graphics memory, so the fit check counts on two thirds of ordinary memory there
   - **Left for Step 4:** pairing, the network listener with encryption, and serving the screens to a phone
 - **Step 2 — Sync-ready storage:** schema change for device IDs, the change log and deletion records, on the current archive.
   No syncing yet. Useful on its own: the log makes "what changed since…" cheap.

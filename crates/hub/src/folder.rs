@@ -5,22 +5,17 @@
 //! hub's socket, its single-instance lock and the engine's runtime files. ChatRecall's own data folder is
 //! refused: moving an existing ChatRecall archive into Frazy is an explicit step the app offers (Step 3), never
 //! something the hub does by being pointed there. Development builds default to a sandbox folder.
-use std::fs;
-use std::io;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use chatrecall_core::paths::{self, DATABASE_FILENAME};
 use chatrecall_core::settings;
+use frazy_platform::{files, ipc};
 
 pub const SOCKET_NAME: &str = "hub.sock";
 pub const LOCK_NAME: &str = "hub.lock";
 pub const RUNTIME_DIR: &str = "run";
 /// Overrides the data folder (as `--data-folder` does).
 pub const ENV_HOME: &str = "FRAZY_HOME";
-
-/// macOS limits a socket's path (`sun_path`) to 104 bytes, including the final NUL.
-const MAX_SOCKET_PATH: usize = 103;
 
 #[derive(Debug, Clone)]
 pub struct DataFolder {
@@ -47,17 +42,15 @@ pub fn default_folder() -> PathBuf {
     if cfg!(debug_assertions) {
         std::env::temp_dir().join("frazy-dev").join("home")
     } else {
-        paths::home_dir()
-            .join("Library")
-            .join("Application Support")
-            .join("Frazy")
+        files::data_folder("Frazy", &paths::home_dir())
     }
 }
 
-/// ChatRecall's real data folders on this Mac: its default one and the one its settings file names, if any.
+/// ChatRecall's real data folders on this computer: its default one and the one its settings file names, if any.
 pub fn chatrecall_folders() -> Vec<PathBuf> {
     let no_env = |_: &str| None;
-    let mut folders = vec![paths::default_home("darwin", &no_env, &paths::home_dir())];
+    let system = paths::current_platform();
+    let mut folders = vec![paths::default_home(system, &no_env, &paths::home_dir())];
     if let Ok(s) = settings::load(&settings::default_settings_path())
         && let Some(f) = s.data_folder
     {
@@ -124,37 +117,24 @@ pub fn prepare(flag: Option<&Path>, protected: &[PathBuf]) -> Result<DataFolder,
         }
     }
     let socket_len = path.join(SOCKET_NAME).as_os_str().len();
-    if socket_len > MAX_SOCKET_PATH {
+    if socket_len > ipc::MAX_PATH {
         return Err(format!(
-            "{} is too long a path for the hub's socket ({socket_len} bytes; macOS allows {MAX_SOCKET_PATH}).",
-            path.display()
+            "{} is too long a path for the hub's socket ({socket_len} bytes; at most {}).",
+            path.display(),
+            ipc::MAX_PATH
         ));
     }
-    make_private_dir(&path).map_err(|e| format!("can't make {}: {e}", path.display()))?;
-    make_private_dir(&path.join(RUNTIME_DIR))
+    files::private_folder(&path).map_err(|e| format!("can't make {}: {e}", path.display()))?;
+    files::private_folder(&path.join(RUNTIME_DIR))
         .map_err(|e| format!("can't make the runtime folder: {e}"))?;
     Ok(DataFolder { path })
-}
-
-fn make_private_dir(path: &Path) -> io::Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)?;
-    let meta = fs::metadata(path)?;
-    if !meta.is_dir() {
-        return Err(io::Error::other("not a folder"));
-    }
-    // A folder that already existed keeps its permissions unless they let others in.
-    if meta.permissions().mode() & 0o077 != 0 {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn refuses_chatrecall_folders_and_their_parents() {
@@ -180,7 +160,12 @@ mod tests {
     #[test]
     fn the_real_chatrecall_folder_is_always_protected() {
         let folders = chatrecall_folders();
-        assert!(folders[0].ends_with("Library/Application Support/ChatRecall"));
+        let expected = if cfg!(target_os = "macos") {
+            "Library/Application Support/ChatRecall"
+        } else {
+            ".local/share/chatrecall"
+        };
+        assert!(folders[0].ends_with(expected), "{folders:?}");
         assert!(prepare(Some(&folders[0]), &folders).is_err());
     }
 
