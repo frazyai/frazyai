@@ -7,10 +7,10 @@ the user's account can open (on Windows, a named pipe; see below). It runs on ma
 window will be its client; so will the phone, in Step 4.
 
 ```sh
-trials/engine/stage.sh                      # once: the pinned llama-server + frazy-engine-guard
-trials/engine/fetch.sh                      # once: the test model (Qwen3-0.6B)
+engine/get.sh                               # once: the pinned llama-server + frazy-engine-guard
+engine/get.sh model                         # once: the test model (Qwen3-0.6B, 610 MB)
 cargo build --release
-target/release/frazy-hub --engine-dir trials/engine/vendor/stage/engine \
+target/release/frazy-hub --engine-dir engine/stage \
   --model ~/.cache/frazy-trials/models/Qwen3-0.6B-Q8_0.gguf &
 target/release/frazy-hub-client hello
 target/release/frazy-hub-client new

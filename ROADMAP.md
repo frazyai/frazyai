@@ -421,6 +421,22 @@ switching to Remote offers to erase the device's copy, and switching to Own copy
       engine on the Mac again, because the guard's code moved
     - **Not yet:** the real engine on Windows (part 3); a real log-out and restart, starting at log-in, a normal account
       without administrator rights (CI's has them), and graphics memory (part 4)
+
+    **Part 3 results (2026-12-19): the real engine answers on all three systems.**
+    - **`engine/`** is the lasting place for the pinned builds (`engine.lock`, with a sha256 for each system) and the script
+      that fetches them and puts together the folder the app bundles (`get.sh`). The trials keep their own copies
+    - **One build per system:** Metal on the Mac; on Linux and Windows the one with Vulkan (27 and 29 MB to download, 60 and
+      57 MB unpacked), which chooses its processor code by itself. Without a graphics card or Vulkan it runs on the processor
+    - **In CI:** `real-engine.yml` runs the hub with the real engine and the 0.6B model on all three (a reply, Stop, search,
+      delete, log-out, the hub killed mid-reply, the next hub) whenever the code or the engine changes
+    - **Measured in CI,** on the processor, 4096 tokens of context: the engine starts in 0.59 s on Linux and 1.04 s on
+      Windows (medians of 12), and is gone about 0.1 s after the hub is killed. The test passed 10 times in a row on
+      both. CI's Mac needs 37 s to start it (a virtual machine); the M2 Pro 0.8 s
+    - **No delay to fix on Windows:** a refused local connection takes 2 s there, but asking more often doesn't
+      start the engine sooner (1.05 s)
+    - **What a computer must have:** on Linux, glibc 2.34 (from 2021), OpenSSL 3 and `libgomp`; on Windows, Microsoft's
+      Visual C++ runtime, which a new PC may lack: the installer has to bring it
+    - **Not yet:** a real graphics card, and everything else on the owner's machines (part 4)
   - **Left for Step 4:** pairing, the network listener with encryption, and serving the screens to a phone
 - **Step 2 — Sync-ready storage:** schema change for device IDs, the change log and deletion records, on the current archive.
   No syncing yet. Useful on its own: the log makes "what changed since…" cheap.
@@ -449,7 +465,7 @@ switching to Remote offers to erase the device's copy, and switching to Own copy
 
   **Done when:** a new chat in the app can recall an earlier one, including an imported one; deleting a chat in the app
   really erases it; incognito chats aren't saved; it works with the internet off
-- **Windows and Linux releases** (after the Mac app's release): installers, signing and updates for each, the fit check
+- **Windows and Linux releases** (after the Mac app's release): installers (on Windows with the Visual C++ runtime), signing and updates for each, the fit check
   with graphics memory, starting at login checked through a real log-out and restart, and testing on real PCs with
   graphics cards from different makers. The app itself (Step 3) is built to run on all three from the start
 - **Step 4 — Remote mode:** pairing, and the phone (or another computer) using the hub over the home network or a private link
