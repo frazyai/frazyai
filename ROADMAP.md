@@ -1,6 +1,7 @@
 # Frazy Roadmap
 
-Frazy is a private, memory-first chat app that runs local models on your own devices: the Mac first, then the phone.
+Frazy is a private, memory-first chat app that runs local models on your own devices: the computer first (Mac, Windows or Linux;
+the Mac is released first), then the phone.
 Its memory is [ChatRecall](https://github.com/samfrazier/ChatRecall), the open memory engine (archive, search, recall,
 memory packages, sync-ready storage), used here as a tagged git dependency.
 
@@ -26,8 +27,8 @@ history (Phases 0–6, the port to Rust, sync-ready storage) stays in
 | Data folder | **The app's own folder, `~/Library/Application Support/Frazy`** (decided 2026-12-18). On first run the app offers to move an existing ChatRecall archive there with the core's `move` (which keeps the device ID and the change log). Development builds always use a sandbox folder, never the real archive |
 | Incognito in the app | **Like a private browser window: an incognito chat is never written to the archive** (decided 2026-12-18). Chats imported with ChatRecall's incognito marker keep ChatRecall's behaviour (saved, but left out of recall) |
 | Jan and LM Studio import | **Ported to Rust in ChatRecall as part of Step 3** (decided 2026-12-18), behind the existing Python tests as in R1–R8, so the app can import with no Python |
-| Platforms | **macOS first** (the hub), the phone next; Windows and Linux later |
-| Audience | **Others too**, not only the owner (decided 2026-12-17): signed and notarized builds, updates, a privacy policy, setup that picks a model the Mac can handle, and a small beta before a public release |
+| Platforms | **The hub runs on macOS, Windows and Linux** (decided 2026-12-19). It is built and tested on all three from Step 1e on, so nothing Mac-only slips in. **The Mac app is released first**; Windows and Linux releases follow it, once their installers are made and they are tested on real PCs and graphics cards. The phone as before. Before: macOS first, Windows and Linux later |
+| Audience | **Others too**, not only the owner (decided 2026-12-17): signed and notarized builds, updates, a privacy policy, setup that picks a model the computer can handle, and a small beta before a public release |
 | License | **AGPL-3.0-only**, with the same contributor license agreement as ChatRecall ([CLA.md](CLA.md)). Every source file carries an SPDX tag, checked in CI (`scripts/check-license.sh`). Names and logos are protected by trademark, not by the license |
 | Your data in the code | **Never.** Tests, fixtures and docs use made-up examples. Trials and tests use a sandbox data folder (`CHATRECALL_HOME` or `--db`), never the real archive |
 
@@ -221,7 +222,7 @@ Changes:
 
 
 ### How devices work together: the user picks
-One device is the **hub** (normally the Mac, running the hub service). Every other device picks a mode in its settings:
+One device is the **hub** (a Mac, Windows or Linux computer, running the hub service). Every other device picks a mode in its settings:
 
 | Mode | Where the memory is | Works when the hub is unreachable? |
 |---|---|---|
@@ -352,6 +353,23 @@ switching to Remote offers to erase the device's copy, and switching to Own copy
     - **Still open:** an update of a notarized app (the step before the beta); a real log-out and restart (1d)
   - **1d — The hub check** (Phase 6 Step F): runs with the window closed, survives a log-out and a restart, saves
     nothing twice, the engine really unloads when idle, no stray processes; idle CPU and memory measured
+  - **1e — The hub on Windows and Linux** (added 2026-12-19, before 3a; Linux first, it's closest to what exists). The hub
+    only builds on a Mac today. ChatRecall's core (tested on all three in CI), Tauri 2, llama.cpp (the pinned b13368 has
+    ready-made builds for all three) and most of the hub's logic carry over. What doesn't moves behind one small
+    platform layer, with a version for each system:
+    - the private connection between the app and the hub, and checking that it's the same user
+    - stopping the engine when the hub dies, and an engine left over from before
+    - stopping in good order at log-out, and one hub per folder
+    - starting at login (launchd on the Mac; proposed: a systemd user service on Linux, Windows' own startup)
+    - the data folder, and who can read it
+    - fetching the right llama.cpp build: CPU and Vulkan first (about 15 to 30 MB each); the CUDA builds are hundreds of
+      MB, so whether to offer them is decided later
+    - the memory-fit check: the Mac's answer comes from Metal, where the memory is shared. A PC may have a graphics card
+      with its own. A careful first version counts on ordinary memory only; graphics memory needs real machines
+
+    **Done when:** the hub's tests pass on macOS, Windows and Linux in CI on every change, with the stand-in engine, and
+    the real engine with the small model answers on each of them at least on the CPU. Not covered by CI, and said so:
+    real graphics cards, and a real log-out and restart on Windows and Linux
   - **Left for Step 4:** pairing, the network listener with encryption, and serving the screens to a phone
 - **Step 2 — Sync-ready storage:** schema change for device IDs, the change log and deletion records, on the current archive.
   No syncing yet. Useful on its own: the log makes "what changed since…" cheap.
@@ -380,6 +398,9 @@ switching to Remote offers to erase the device's copy, and switching to Own copy
 
   **Done when:** a new chat in the app can recall an earlier one, including an imported one; deleting a chat in the app
   really erases it; incognito chats aren't saved; it works with the internet off
+- **Windows and Linux releases** (after the Mac app's release): installers, signing and updates for each, the fit check
+  with graphics memory, starting at login checked through a real log-out and restart, and testing on real PCs with
+  graphics cards from different makers. The app itself (Step 3) is built to run on all three from the start
 - **Step 4 — Remote mode:** pairing, and the phone (or another computer) using the hub over the home network or a private link
 - **Step 5 — Own copy mode, then Automatic:** sync through the change log, the conflict rule, re-sync after long offline gaps
 - **Later — bring your own model:** load any compatible GGUF model from disk or Hugging Face, with a warning that untested
@@ -387,7 +408,7 @@ switching to Remote offers to erase the device's copy, and switching to Own copy
 - **Step 6 — Optional model on the phone (llama.cpp there too):** only after a test shows a ~4B model handles recall acceptably on a phone
   (speed, battery, heat)
 
-**Done when (whole plan):** on a Mac and a phone, a chat saved on one is recallable on the other in every mode the user picks;
+**Done when (whole plan):** on a computer (Mac, Windows or Linux) and a phone, a chat saved on one is recallable on the other in every mode the user picks;
 a chat deleted on either is gone on both, including after one was offline; and nothing ever leaves the user's devices.
 
 ### Defender: helping people defend themselves online
