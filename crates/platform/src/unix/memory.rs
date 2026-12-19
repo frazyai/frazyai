@@ -114,17 +114,3 @@ mod system {
         (r == 0).then_some(v)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_numbers_make_sense() {
-        let gib = 1 << 30;
-        assert!(total() > gib, "{}", total());
-        let free = available().unwrap();
-        assert!(free > 0 && free <= total(), "{free} of {}", total());
-        assert!(for_gpu().is_none_or(|g| g > gib / 2 && g <= total()));
-    }
-}

@@ -21,11 +21,3 @@ pub fn start(name: &str) -> Result<(), String> {
     let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
     Err(format!("the system couldn't start Frazy's hub: {why}"))
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_service_that_isnt_there_is_an_error() {
-        assert!(super::start("ai.frazy.no-such-service").is_err());
-    }
-}

@@ -6,6 +6,8 @@
 //! the connection, and `llama-server` cancels the task as soon as it sees the client gone.
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub struct Response {
@@ -37,11 +39,16 @@ impl Response {
 
 /// A handle that aborts an in-flight request from any thread.
 #[derive(Clone)]
-pub struct Canceller(std::sync::Arc<TcpStream>);
+pub struct Canceller(Arc<(TcpStream, AtomicBool)>);
 
 impl Canceller {
     pub fn cancel(&self) {
-        let _ = self.0.shutdown(Shutdown::Both);
+        self.0 .1.store(true, Ordering::SeqCst);
+        let _ = self.0 .0.shutdown(Shutdown::Both);
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.0 .1.load(Ordering::SeqCst)
     }
 }
 
@@ -77,7 +84,7 @@ pub fn request(
     if let Some(b) = body {
         w.write_all(b.as_bytes())?;
     }
-    let canceller = Canceller(std::sync::Arc::new(stream.try_clone()?));
+    let canceller = Canceller(Arc::new((stream.try_clone()?, AtomicBool::new(false))));
     let mut r = BufReader::new(stream);
 
     let mut status_line = String::new();

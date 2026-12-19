@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Start, stream from, cancel and stop the bundled `llama-server`.
 use crate::http::{self, Canceller, Response};
-use frazy_platform::{process, random_hex};
+use frazy_platform::{guard, process, random_hex};
 use serde_json::{json, Value};
 use std::fs;
 use std::io;
@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 pub struct EngineConfig {
     /// The folder holding `llama-server` and its dylibs (inside the app: `Contents/Frameworks/engine` or similar).
     pub server_dir: PathBuf,
-    /// The guard helper. `None` runs `llama-server` directly (no protection if the app crashes).
+    /// The guard program, where the system needs one (`frazy_platform::guard::PROGRAM`). Without it, `llama-server`
+    /// outlives a crashed hub there.
     pub guard: Option<PathBuf>,
     pub model: PathBuf,
     pub ctx: u32,
@@ -40,6 +41,7 @@ pub struct Engine {
     /// Time from spawning to `/health` answering 200.
     pub startup: Duration,
     stopped: bool,
+    _tied: guard::Tied,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -96,8 +98,8 @@ impl ChatStream {
                     timings: v.get("timings").cloned(),
                 }))
             }
-            // A cancelled stream ends with a reset or shutdown socket: that is the expected end.
-            Err(e) if is_closed(&e) => {
+            // A cancelled stream ends with some error, a different one on each system: that is the expected end.
+            Err(e) if self.canceller.cancelled() || is_closed(&e) => {
                 self.done = true;
                 None
             }
@@ -138,7 +140,9 @@ impl Engine {
     fn try_start(cfg: &EngineConfig) -> io::Result<Engine> {
         let port = free_port()?;
         let api_key = random_hex(16)?;
-        let server = cfg.server_dir.join("llama-server");
+        let server = cfg
+            .server_dir
+            .join(format!("llama-server{}", std::env::consts::EXE_SUFFIX));
         let mut args: Vec<String> = vec![
             "-m".into(),
             cfg.model.to_string_lossy().into(),
@@ -179,8 +183,13 @@ impl Engine {
             }
         };
         // llama-server also takes options from LLAMA_* variables, such as one that logs whole prompts.
+        // (Windows doesn't mind their case.)
         for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().starts_with("LLAMA_") {
+            if name
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("LLAMA_")
+            {
                 cmd.env_remove(name);
             }
         }
@@ -188,7 +197,11 @@ impl Engine {
             .stdout(log.try_clone()?)
             .stderr(log);
         let t0 = Instant::now();
-        let mut child = cmd.spawn()?;
+        let mut child = process::without_window(&mut cmd).spawn()?;
+        let tied = guard::tie(&child).inspect_err(|_| {
+            let _ = child.kill();
+            let _ = child.wait();
+        })?;
         if cfg.guard.is_none() {
             fs::write(&pidfile, child.id().to_string())?;
         }
@@ -227,6 +240,7 @@ impl Engine {
             runtime_dir: cfg.runtime_dir.clone(),
             startup: t0.elapsed(),
             stopped: false,
+            _tied: tied,
         })
     }
 

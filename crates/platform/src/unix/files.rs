@@ -48,6 +48,17 @@ pub fn make_everything_private() {
     unsafe { libc::umask(0o077) };
 }
 
+/// Is this file or folder the user's own, and closed to everybody else?
+pub fn is_private(path: &Path) -> io::Result<bool> {
+    let meta = fs::metadata(path)?;
+    Ok(meta.uid() == unsafe { libc::geteuid() } && meta.permissions().mode() & 0o077 == 0)
+}
+
+/// The full path of something that exists, with symlinks resolved.
+pub fn real_path(path: &Path) -> io::Result<PathBuf> {
+    path.canonicalize()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,6 +78,9 @@ mod tests {
             .open(&file)
             .unwrap();
         assert_eq!(mode(&file), 0o600);
+        assert!(is_private(&file).unwrap() && is_private(&folder).unwrap());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(!is_private(&file).unwrap());
         assert!(private_folder(&file).is_err());
     }
 

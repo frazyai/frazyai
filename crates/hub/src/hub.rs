@@ -38,7 +38,7 @@ use chatrecall_core::{Archive, archive, search};
 use frazy_engine::engine::{Client, Engine, EngineConfig};
 use frazy_engine::http::Canceller;
 use frazy_platform::ipc::{self, Listener, Stream};
-use frazy_platform::random_hex;
+use frazy_platform::{guard, random_hex};
 use serde_json::{Value, json};
 
 use crate::draft::{self, Draft};
@@ -63,7 +63,7 @@ pub const SOURCE: &str = "frazy";
 const TITLE_CHARS: usize = 60;
 
 pub enum EngineSource {
-    /// Start the bundled `llama-server` (through `frazy-engine-guard`, both in `engine_dir`) when a reply first
+    /// Start the bundled `llama-server` (in `engine_dir`, with `frazy-engine-guard` where the system needs it) when a reply first
     /// needs it.
     Bundled {
         engine_dir: PathBuf,
@@ -780,7 +780,7 @@ impl Hub {
                 }
                 let cfg = EngineConfig {
                     server_dir: engine_dir.clone(),
-                    guard: Some(engine_dir.join("frazy-engine-guard")),
+                    guard: guard::PROGRAM.map(|p| engine_dir.join(p)),
                     model: model.clone(),
                     ctx: *ctx,
                     extra_args: vec![],

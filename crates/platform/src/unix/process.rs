@@ -42,6 +42,11 @@ pub fn apart(command: &mut Command) -> &mut Command {
     command.process_group(0)
 }
 
+/// Start `command` without a window of its own. Only Windows would open one.
+pub fn without_window(command: &mut Command) -> &mut Command {
+    command
+}
+
 /// The ways the system or the user asks a program to stop: at log-out, with Ctrl-C, by closing a terminal.
 pub struct StopRequests(libc::sigset_t);
 

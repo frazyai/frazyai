@@ -88,7 +88,7 @@ pub fn resolved(path: &Path) -> PathBuf {
             break;
         }
     }
-    let mut out = existing.canonicalize().unwrap_or(existing);
+    let mut out = files::real_path(&existing).unwrap_or(existing);
     for name in rest.into_iter().rev() {
         out.push(name);
     }
@@ -134,7 +134,6 @@ pub fn prepare(flag: Option<&Path>, protected: &[PathBuf]) -> Result<DataFolder,
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn refuses_chatrecall_folders_and_their_parents() {
@@ -152,8 +151,7 @@ mod tests {
         }
         let ok = prepare(Some(&dir.path().join("Frazy")), &protected).unwrap();
         assert!(ok.path.ends_with("Frazy"));
-        let mode = fs::metadata(&ok.path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700);
+        assert!(files::is_private(&ok.path).unwrap());
         assert!(ok.runtime().is_dir());
     }
 
@@ -162,6 +160,8 @@ mod tests {
         let folders = chatrecall_folders();
         let expected = if cfg!(target_os = "macos") {
             "Library/Application Support/ChatRecall"
+        } else if cfg!(windows) {
+            "AppData/Local/ChatRecall"
         } else {
             ".local/share/chatrecall"
         };
@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn a_too_long_folder_is_refused_before_anything_is_made() {
         let dir = tempfile::tempdir().unwrap();
-        let long = dir.path().join("x".repeat(120));
+        let long = dir.path().join("x".repeat(250));
         assert!(prepare(Some(&long), &[]).unwrap_err().contains("too long"));
         assert!(!long.exists());
     }

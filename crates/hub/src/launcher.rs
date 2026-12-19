@@ -124,7 +124,7 @@ impl Launcher {
             }
             if Instant::now() > deadline {
                 return Err(if asked_to_stop && started.is_none() {
-                    "the old hub didn't stop: restart the Mac, or try again in a moment".into()
+                    "the old hub didn't stop: restart the computer, or try again in a moment".into()
                 } else {
                     "the hub didn't start in time".into()
                 });
