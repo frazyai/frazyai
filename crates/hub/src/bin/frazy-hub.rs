@@ -9,7 +9,7 @@
 //! window has been open, closing the last one stops the hub, unless the `keep_running` setting is on.
 //! With `--login-item` (how the system starts it) it exits 0 when it can't start, or has crashed too often, so that it
 //! isn't started again; the reason is in `run/problem.txt`. Otherwise it exits 1, or 3 if another hub is running.
-//! The engine folder holds `llama-server`, its libraries and `frazy-engine-guard` (`trials/engine/stage.sh`
+//! The engine folder holds `llama-server`, its libraries and `frazy-engine-guard` (`engine/get.sh`
 //! builds one); the model defaults to FRAZY_MODEL.
 //! A release build has no terminal window on Windows, so there its messages are only in `run/hub.log`.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]

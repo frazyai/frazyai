@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The `frazy-hub` program with the real engine and a real model, on a sandbox folder. Needs the staged engine
-//! (`trials/engine/stage.sh`) and the test model (`trials/engine/fetch.sh`), so it's ignored by default:
+//! (`engine/get.sh`) and the test model (`engine/get.sh model`), so it's ignored by default:
 //!
 //!   cargo test -p frazy-hub --test real_engine -- --ignored
 //!
@@ -16,9 +16,7 @@ use frazy_hub::client::Client;
 fn engine_dir() -> PathBuf {
     std::env::var_os("FRAZY_ENGINE_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../trials/engine/vendor/stage/engine")
-        })
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engine/stage"))
 }
 
 fn model() -> PathBuf {
@@ -63,9 +61,9 @@ fn the_hub_with_the_real_engine() {
         engine_dir()
             .join(format!("llama-server{}", std::env::consts::EXE_SUFFIX))
             .is_file(),
-        "run trials/engine/stage.sh first"
+        "run engine/get.sh first"
     );
-    assert!(model().is_file(), "run trials/engine/fetch.sh first");
+    assert!(model().is_file(), "run engine/get.sh model first");
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let (mut hub, c) = start_hub(&home);
@@ -85,6 +83,12 @@ fn the_hub_with_the_real_engine() {
         t.elapsed().as_secs_f64()
     );
     assert_eq!(event, "done", "{done}");
+    let log = std::fs::read_to_string(home.join("run").join("hub.log")).unwrap();
+    let started = log.lines().find(|l| l.contains("engine started"));
+    eprintln!(
+        "{}",
+        started.expect("the log says how long the engine took")
+    );
     assert_eq!(done["stopped"], false);
     let pid = common::engine_pid(&home);
     assert!(common::engine_runs(pid));

@@ -1,0 +1,44 @@
+name: real engine
+
+# The hub with the real llama-server and a small model, on every system. Apart from the other checks because of the
+# 610 MB model, and only when something changes that it could notice.
+on:
+  push:
+    branches: [main, "ci/**"]
+    paths: &paths
+      - "crates/**"
+      - "engine/**"
+      - "Cargo.*"
+      - ".github/workflows/real-engine.yml"
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  real-engine:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/frazy-trials/models
+          key: model-${{ runner.os }}-${{ hashFiles('engine/engine.lock') }}
+      - run: engine/get.sh model
+      - run: engine/get.sh
+      - run: cargo test -p frazy-hub --test real_engine -- --ignored --nocapture

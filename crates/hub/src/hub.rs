@@ -788,6 +788,8 @@ impl Hub {
                     ready_timeout: Duration::from_secs(120),
                 };
                 let e = Engine::start(&cfg).map_err(|e| format!("the engine didn't start: {e}"))?;
+                let took = e.startup.as_secs_f64();
+                log::write(&format!("engine started in {took:.2} s"));
                 let client = e.client();
                 *slot = Some(e);
                 Ok((client, name))

@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# The llama.cpp build Frazy bundles on each system. b13368 is the exact commit of the stable tag v1.2.0
+# (7b923e60af99239b876f33c192b736623ab573cf), which ships no binaries itself.
+# To move to another build: change the tag, and the sha256 of each file as the release page gives it.
+LLAMA_TAG=b13368
+LLAMA_URL=https://github.com/ggml-org/llama.cpp/releases/download/b13368
+
+# Apple silicon, with Metal.
+MACOS_ARM64_FILE=llama-b13368-bin-macos-arm64.tar.gz
+MACOS_ARM64_SHA256=615d610946ca893197d29d6fe4fced29db4a65aafc06c6883617902cdf8b066c
+# With Vulkan for graphics cards of any make. Without one, or without Vulkan, they run on the processor.
+LINUX_X64_FILE=llama-b13368-bin-ubuntu-vulkan-x64.tar.gz
+LINUX_X64_SHA256=cf3808175fe69d93f2b5283a9585638603cb61a7b4e6bb7e03fc2f8994ebddd5
+WINDOWS_X64_FILE=llama-b13368-bin-win-vulkan-x64.zip
+WINDOWS_X64_SHA256=77549767d85ad0fa04d8c5823394baad7b24ee032e2f444b065c65d51e125a07
+
+# The small model for tests (never committed, never shipped).
+MODEL_FILE=Qwen3-0.6B-Q8_0.gguf
+MODEL_URL=https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf
+MODEL_SHA256=9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031
