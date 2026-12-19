@@ -290,8 +290,8 @@ switching to Remote offers to erase the device's copy, and switching to Own copy
     the window starts the hub and the hub stops when the window closes. The engine loads on demand and unloads after 10
     idle minutes
 
-    **1b results so far (2026-12-18): everything but the Login Item.** Registering with SMAppService needs a signed app
-    around the hub, so that part is still open: proven with a tiny test app, or left for 3a.
+    **1b results (2026-12-18): done,** with the Login Item proven in a tiny signed test app (`trials/login-item`); the
+    app itself registers the hub in 3a.
     - **Engine unloading:** after `engine_idle_minutes` without a reply (10 by default, 1 to 1440, or null for never).
       Never during a reply; the next reply starts it again. An engine that crashed is started again too
     - **Settings:** `settings.json` in the data folder, read and changed through the hub (`GET` / `PATCH
@@ -305,6 +305,20 @@ switching to Remote offers to erase the device's copy, and switching to Own copy
       Qwen3-0.6B and a 1-minute limit: unloaded after 61 s (a 530 MB process gone), back on the next message; the hub
       alone used no measurable CPU in 20 s and 4 MB of memory (development build); after `kill -9` of the window it
       exited by itself in 5.1 s, with nothing left running
+    - **The Login Item** (SMAppService agent; hub in `Contents/Helpers`, its launchd plist in
+      `Contents/Library/LaunchAgents`; signed with an Apple Development identity and the hardened runtime, run from a
+      build folder): registering worked the first time and the hub answered 0.2 s later, run by launchd. With
+      `keep_running` on it outlived its window's crash and still replied. After `kill -9`, macOS started a new hub in
+      3.2 s with the chats intact, and the old engine was gone. With it off, the hub stopped by itself after 5.1 s and
+      stayed stopped (`KeepAlive` only after a failure). Unregistering stopped it at once and removed its socket
+    - **For 3a:**
+      - The plist is fixed when the app is built, so it can't name a user's folder or model. The default data folder and
+        engine folder already work without arguments; the model has to come from the settings (3d)
+      - The registration stays after the hub stops itself, so turning the setting off must also unregister
+      - Unregistering stops the hub at once, even under an open window: the app then starts its own
+      - Not tried yet, but expected from the code: registering while a hub the app started is still running gives
+        launchd one that fails ("another hub is already running") and is retried. Stop the first one before registering
+      - Still to check: a Developer ID signed, notarized app, and an app update (1c); a log-out and restart (1d)
   - **1c — Staying safe and clean:** macOS restarts the hub after a crash; it stops cleanly at log-out; an app update
     replaces the old hub; the window reconnects if the hub restarts; logs never hold chat text. ChatRecall's CLI and MCP
     server can still open the same archive (the core's locks handle it)
