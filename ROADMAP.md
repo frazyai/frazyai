@@ -353,6 +353,21 @@ switching to Remote offers to erase the device's copy, and switching to Own copy
     - **Still open:** an update of a notarized app (the step before the beta); a real log-out and restart (1d)
   - **1d — The hub check** (Phase 6 Step F): runs with the window closed, survives a log-out and a restart, saves
     nothing twice, the engine really unloads when idle, no stray processes; idle CPU and memory measured
+
+    **1d results (2026-12-19, M2 Pro, macOS 27.2): passed.** A signed test app's real Login Item
+    (`trials/login-item/try-restart.sh`), with the real engine and Qwen3-0.6B, its window closed, and "Reopen windows
+    when logging back in" off, so only the Login Item could bring the hub back:
+    - **Log-out,** with the engine loaded: the hub stopped in good order, and macOS started a new one 10 s later, at the
+      log-in. The old hub and engine were gone
+    - **Restart,** also with the engine loaded: stopped in good order; a new hub was up 28 s after the Mac started
+    - **Nothing lost or saved twice:** every chat was identical after both, and the archive's integrity check is clean
+    - **The engine** unloaded after 60 s with a 1-minute limit (529 MB given back). After a log-in it isn't loaded until
+      the first message
+    - **Idle cost:** left alone for 10 h 55 min with the engine loaded, the hub's CPU time didn't
+      visibly grow (0.22 s in all, the same as after its first 78 s) and it held 3.6 MB of memory (the Mac may have slept
+      for part of it). The next message was answered as usual
+
+    **Step 1 is done on the Mac.** 1e takes the hub to Windows and Linux
   - **1e — The hub on Windows and Linux** (added 2026-12-19, before 3a; Linux first, it's closest to what exists). The hub
     only builds on a Mac today. ChatRecall's core (tested on all three in CI), Tauri 2, llama.cpp (the pinned b13368 has
     ready-made builds for all three) and most of the hub's logic carry over. What doesn't moves behind one small
