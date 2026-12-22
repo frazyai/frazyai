@@ -30,7 +30,8 @@ jobs:
           - os: macos-latest
           - os: ubuntu-latest
             build: --no-bundle
-            screen: xvfb-run -a
+            # No desktop session runs here, and the window would wait half a minute for its services.
+            screen: DBUS_SESSION_BUS_ADDRESS=disabled:/ xvfb-run -a
           - os: windows-latest
             build: --no-bundle
     runs-on: ${{ matrix.os }}
