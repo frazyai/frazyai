@@ -158,9 +158,19 @@ impl Client {
         self.json("PATCH", "/v1/settings", Some(changes))
     }
 
+    /// The engine's `state` and its `model`.
+    pub fn engine(&self) -> Result<Value> {
+        self.json("GET", "/v1/engine", None)
+    }
+
+    /// Start the engine now instead of with the first reply; answers once it is ready.
+    pub fn start_engine(&self) -> Result<Value> {
+        self.json("POST", "/v1/engine/start", None)
+    }
+
     /// `running`, `stopped` or `changing`.
     pub fn engine_state(&self) -> Result<String> {
-        let v = self.json("GET", "/v1/engine", None)?;
+        let v = self.engine()?;
         Ok(v["state"].as_str().unwrap_or_default().to_string())
     }
 

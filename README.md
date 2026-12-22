@@ -10,9 +10,9 @@ searchable archive of your chats, memory packages you approve, local incognito m
 Frazy adds the app around it: the screens, a built-in model engine (llama.cpp), a model manager, and later the phone
 and syncing between your devices.
 
-> **Status: just started (December 2026).** Nothing to install yet. The first step is the
-> [F0 trial](ROADMAP.md#f0--trial): the bundled model engine, a Tauri vs SwiftUI comparison for the screens, and
-> calling ChatRecall's core from the app. See the [roadmap](ROADMAP.md).
+> **Status: early development (started December 2026).** Nothing to install yet. The hub (the archive and the model
+> engine in the background) runs on macOS, Windows and Linux; the [app's window](app/README.md) is being built on it,
+> for the Mac first. See the [roadmap](ROADMAP.md).
 
 ## Principles
 

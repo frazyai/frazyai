@@ -1,0 +1,3 @@
+{
+  "bundle": { "macOS": { "files": { "Helpers": "../stage/helpers" } } }
+}

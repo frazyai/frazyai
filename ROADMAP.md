@@ -447,6 +447,22 @@ switching to Remote offers to erase the device's copy, and switching to Own copy
 - **Step 3 — The Mac app:** Tauri 2 screens (Svelte + TypeScript), the hub's client. Planned 2026-12-18:
   - **3a — App skeleton:** an `app/` project (the trials stay throwaway) with the hub and the engine bundled: both in
     `Contents/Helpers` (so signing works later), the engine with a random API key on 127.0.0.1 only. **Done when:** the app opens, starts the hub and engine, and quitting or a crash leaves no stray process
+
+    **Built 2026-12-22, on the Mac.**
+    - **`app/`** is the window (Tauri 2, Svelte 5, TypeScript). On macOS the hub is in `Contents/Helpers`, with the engine
+      in a folder beside it; elsewhere both are in the app's resources. The whole app is 44 MB
+    - **The first screen** says whether the hub and the engine run, and shows the reason with "Try again" when one
+      doesn't. The page asks for the engine as soon as it is connected (new: `POST /v1/engine/start`), so the first reply
+      won't wait for it; unused, it unloads after the usual idle time
+    - **The page is shut in:** it can talk to the app and to no other address, and its web view keeps nothing on disk
+    - **The engine's key** is no longer on its command line, where other users of the computer could read it. A server that
+      answers without the key is refused
+    - **Checked on the M2 Pro with the real engine:** quitting, closing the window and a crash each leave nothing
+      running after 5 s (at most 30 s if the app crashes before it has connected); a hub that stops under an open window
+      is replaced in under a second, and its engine too
+    - **Not yet:** choosing a model (3d; until then `FRAZY_MODEL` names one), the icon (a placeholder), and installers for
+      Linux and Windows (their release)
+
   - **3b — Chat, saved into the archive:** streamed replies, Stop, a chat list, new chat, rename, delete (the core's real
     erase), and incognito chats that are never written. Messages are saved through the core as the app's own source,
     which needs ChatRecall change 6 (the source name, and how the recall tools' app filter and descriptions name it).

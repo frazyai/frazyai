@@ -33,6 +33,6 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      # The hub's API tests use a stand-in engine; the real-engine test is run by hand (see crates/hub/tests).
-      - run: cargo test --workspace --no-fail-fast
+      - run: cargo clippy --all-targets -- -D warnings
+      # Without the app, which app.yml builds. The API tests use a stand-in engine; real-engine.yml has the real one.
+      - run: cargo test --no-fail-fast
