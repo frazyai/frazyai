@@ -121,6 +121,7 @@ fn the_app_starts_everything_and_leaves_nothing_behind() {
     });
     let second = app.wait_for_engine();
     assert_ne!(first, second);
+    eprintln!("{}", app.log()); // where the time went, if it took long
     assert!(app.window.try_wait().unwrap().is_none());
 
     app.crash();
