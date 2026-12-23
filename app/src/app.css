@@ -1,0 +1,38 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+:root {
+  --page: #fafafa;
+  --raised: #ffffff;
+  --text: #1c1c1e;
+  --quiet: #66666c;
+  --line: #dedee2;
+  --good: #2e9e5b;
+  --busy: #3b7de0;
+  --bad: #d0443a;
+  --off: #a9a9b0;
+  color-scheme: light dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #18181a;
+    --raised: #212124;
+    --text: #f0f0f2;
+    --quiet: #a0a0a8;
+    --line: #35353a;
+    --good: #44bf76;
+    --busy: #6aa2f5;
+    --bad: #ef6a5f;
+    --off: #6a6a72;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--text);
+  font: 15px/1.45 system-ui, sans-serif;
+}

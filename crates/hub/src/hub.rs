@@ -18,13 +18,14 @@
 //! | `GET /v1/settings` | the settings (`keep_running`, `engine_idle_minutes`) |
 //! | `PATCH /v1/settings` | changes the settings named in the body, and answers with all of them |
 //! | `POST /v1/hub/stop` | stops the hub in good order (a reply being written is saved as stopped) |
-//! | `GET /v1/engine` | `{"state"}`: `running`, `stopped`, or `changing` (starting or stopping) |
+//! | `GET /v1/engine` | `{"state", "model"}`: `running`, `stopped`, or `changing` (starting or stopping); `model` is its name, `null` if none is chosen |
+//! | `POST /v1/engine/start` | starts the engine ahead of the first reply; answers like `GET /v1/engine` once it is ready, or 409 if no model is chosen |
 //!
 //! **When the hub stops by itself:** once the last window has closed (or crashed: the system closes its
 //! connection either way) and [`Timing::window_grace`] has passed, unless `keep_running` is on or a reply is still
 //! being written. A hub no window ever opened runs until it's told to stop, unless it was started for one
-//! ([`Config::for_window`]). **When the engine unloads:** after `engine_idle_minutes` without a reply; the next
-//! reply starts it again.
+//! ([`Config::for_window`]). **When the engine unloads:** after `engine_idle_minutes` without a reply (or since
+//! `POST /v1/engine/start`); the next reply starts it again.
 use std::fs::File;
 use std::io::Read;
 use std::path::PathBuf;
@@ -471,6 +472,34 @@ impl Hub {
         }
     }
 
+    /// The name of the model the engine runs, if one is chosen.
+    fn model_name(&self) -> Option<String> {
+        match &self.config.engine {
+            EngineSource::Attached { model_name, .. } => Some(model_name.clone()),
+            EngineSource::Bundled { model, .. } => {
+                model.file_stem().map(|s| s.to_string_lossy().into_owned())
+            }
+        }
+    }
+
+    fn engine_status(&self) -> Value {
+        json!({ "state": self.engine_state(), "model": self.model_name() })
+    }
+
+    /// Start the engine before a reply needs it. Unused, it unloads like after a reply.
+    fn start_engine(&self) -> Result<Value, Fail> {
+        if self.model_name().is_none() {
+            return Err((409, "no model is chosen yet".into()));
+        }
+        self.engine().map_err(internal)?;
+        self.update_life(|l| {
+            if !l.replying {
+                l.idle_since = Some(Instant::now());
+            }
+        });
+        Ok(self.engine_status())
+    }
+
     /// Hold the connection open until the app's end closes.
     fn window(&self, conn: &mut Stream) -> Result<(), Fail> {
         self.update_life(|l| l.windows += 1);
@@ -612,8 +641,14 @@ impl Hub {
             ("PATCH", ["", "v1", "settings"]) => {
                 ok(self.change_settings(&req.json().map_err(|e| (400, e))?)?)
             }
-            ("GET", ["", "v1", "engine"]) => ok(json!({ "state": self.engine_state() })),
-            (_, ["", "v1", "hub", "stop"] | ["", "v1", "window" | "settings" | "engine"])
+            ("GET", ["", "v1", "engine"]) => ok(self.engine_status()),
+            ("POST", ["", "v1", "engine", "start"]) => ok(self.start_engine()?),
+            (
+                _,
+                ["", "v1", "hub", "stop"]
+                | ["", "v1", "engine", "start"]
+                | ["", "v1", "window" | "settings" | "engine"],
+            )
             | (_, ["", "v1", "chats"] | ["", "v1", "chats", _] | ["", "v1", "chats", _, "reply"])
             | (_, ["", "v1", "reply", "stop"] | ["", "v1", "search"] | ["", "v1", "hello"]) => {
                 Err((405, format!("{m} isn't used on {}", req.path)))
@@ -760,10 +795,7 @@ impl Hub {
                 model,
                 ctx,
             } => {
-                let name = model
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                let name = self.model_name().unwrap_or_default();
                 let mut slot = lock(&self.engine);
                 if self.shutting_down.load(Ordering::SeqCst) {
                     return Err("the hub is stopping".into());

@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # The app's Rust crates. The trials under trials/ keep their own projects and are not part of this workspace.
 [workspace]
-members = ["crates/engine", "crates/hub", "crates/platform"]
+members = ["app/src-tauri", "crates/engine", "crates/hub", "crates/platform"]
+# What plain `cargo test` and the like cover. The app needs more to build: see app/README.md.
+default-members = ["crates/engine", "crates/hub", "crates/platform"]
 resolver = "2"
 
 [workspace.package]

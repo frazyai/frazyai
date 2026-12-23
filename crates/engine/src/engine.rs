@@ -150,9 +150,6 @@ impl Engine {
             "127.0.0.1".into(),
             "--port".into(),
             port.to_string(),
-            // Without a key, any web page open in a browser could use the server (CORS allows all origins).
-            "--api-key".into(),
-            api_key.clone(),
             "--no-webui".into(),
             "-c".into(),
             cfg.ctx.to_string(),
@@ -193,6 +190,9 @@ impl Engine {
                 cmd.env_remove(name);
             }
         }
+        // Without a key, any web page open in a browser could use the server (CORS allows all origins). Not among the
+        // arguments: other users of the computer can see those.
+        cmd.env("LLAMA_API_KEY", &api_key);
         cmd.stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
@@ -229,6 +229,10 @@ impl Engine {
                 Some(Duration::from_secs(2)),
             ) {
                 if r.status == 200 {
+                    if !refuses_without_key(port) {
+                        kill_tree(&mut child, &cfg.runtime_dir);
+                        return Err(io::Error::other("llama-server answers without its key"));
+                    }
                     break;
                 }
             }
@@ -402,6 +406,20 @@ pub fn sweep_stale(runtime_dir: &Path) -> Option<u32> {
         return Some(pid);
     }
     None
+}
+
+/// Makes sure that the server took its key: one that didn't would work just as well, for everybody.
+fn refuses_without_key(port: u16) -> bool {
+    let limit = Some(Duration::from_secs(5));
+    http::request(
+        port,
+        "POST",
+        "/v1/chat/completions",
+        None,
+        Some("{}"),
+        limit,
+    )
+    .is_ok_and(|(r, _)| r.status == 401)
 }
 
 fn free_port() -> io::Result<u16> {

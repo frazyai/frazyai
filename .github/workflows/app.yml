@@ -1,0 +1,70 @@
+name: app
+
+# Builds the app with the hub and the real engine inside it, and opens it, on every system. Nothing is signed or kept.
+on:
+  push:
+    branches: [main, "ci/**"]
+    paths: &paths
+      - "app/**"
+      - "crates/**"
+      - "engine/**"
+      - "Cargo.*"
+      - ".github/workflows/app.yml"
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  app:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+          - os: ubuntu-latest
+            build: --no-bundle
+            # No desktop session runs here, and the window would wait half a minute for its services.
+            screen: DBUS_SESSION_BUS_ADDRESS=disabled:/ xvfb-run -a
+          - os: windows-latest
+            build: --no-bundle
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev librsvg2-dev libayatana-appindicator3-dev xvfb
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/frazy-trials/models
+          key: model-${{ runner.os }}-${{ hashFiles('engine/engine.lock') }}
+      - run: engine/get.sh model
+      # No package runs a script of its own while it's installed.
+      - run: npm ci --ignore-scripts
+        working-directory: app
+      - run: ./stage.sh
+        working-directory: app
+      - run: npx tauri build ${{ matrix.build }}
+        working-directory: app
+      - run: cargo clippy --locked -p frazy-app --all-targets -- -D warnings
+      - run: cargo test --locked -p frazy-app
+      - run: ${{ matrix.screen }} cargo test --locked -p frazy-app --test opens -- --ignored --nocapture

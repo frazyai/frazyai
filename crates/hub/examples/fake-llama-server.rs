@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! A stand-in for the bundled `llama-server` program, for the hub's tests: takes the same `--port` and
-//! `--api-key`, and answers every chat with a few words, or slowly if it's asked to go "slowly". Asked to
+//! `LLAMA_API_KEY`, and answers every chat with a few words, or slowly if it's asked to go "slowly". Asked to
 //! "crash", it exits.
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -14,7 +14,8 @@ fn main() {
         let i = args.iter().position(|a| a == name).expect(name);
         args[i + 1].clone()
     };
-    let key = format!("authorization: bearer {}", value("--api-key"));
+    let key = std::env::var("LLAMA_API_KEY").unwrap();
+    let key = format!("authorization: bearer {key}");
     let listener = TcpListener::bind(format!("127.0.0.1:{}", value("--port"))).unwrap();
     for conn in listener.incoming().flatten() {
         let key = key.clone();

@@ -40,8 +40,17 @@ fn timing(grace: Duration, idle: Duration) -> Timing {
 }
 
 fn start(for_window: bool, timing: Timing) -> TestHub {
+    start_with(for_window, timing, |model| model)
+}
+
+fn start_with(
+    for_window: bool,
+    timing: Timing,
+    choose: impl FnOnce(PathBuf) -> PathBuf,
+) -> TestHub {
     let dir = tempfile::tempdir().unwrap();
     let (engine_dir, model) = common::stand_in_engine(dir.path());
+    let model = choose(model);
     let home = dir.path().join("home");
     let running = hub::bind(Config {
         folder: folder::prepare(Some(&home), &[]).unwrap(),
@@ -126,6 +135,32 @@ fn an_idle_engine_unloads_and_comes_back() {
     assert_ne!(pid(&t.home), first);
     let chat = t.c.chat(id).unwrap();
     assert_eq!(chat["messages"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn the_app_can_start_the_engine_ahead_of_a_reply() {
+    let t = start(false, timing(NEVER, Duration::from_secs(2)));
+    let ready = json!({ "state": "running", "model": "stand-in" });
+    assert_eq!(t.c.start_engine().unwrap(), ready);
+    let first = pid(&t.home);
+    assert_eq!(t.c.start_engine().unwrap(), ready, "again does nothing");
+    assert_eq!(pid(&t.home), first);
+    // No reply came: it doesn't stay in memory for good.
+    wait("the engine to unload", || {
+        t.c.engine_state().unwrap() == "stopped"
+    });
+    assert!(!common::engine_runs(first));
+}
+
+#[test]
+fn without_a_model_the_engine_says_so() {
+    let t = start_with(false, timing(NEVER, NEVER), |_| PathBuf::new());
+    let engine = t.c.engine().unwrap();
+    assert_eq!(engine, json!({ "state": "stopped", "model": null }));
+    assert_eq!(t.c.start_engine().unwrap_err().status, 409);
+    let t = start_with(false, timing(NEVER, NEVER), |_| "gone.gguf".into());
+    let e = t.c.start_engine().unwrap_err();
+    assert!(e.status == 500 && e.message.contains("gone.gguf"), "{e}");
 }
 
 #[test]
