@@ -270,7 +270,7 @@ switching to Remote offers to erase the device's copy, and switching to Own copy
       delete chats, a reply streamed as Server-Sent Events (`start`, `token`, `done` or `error`), Stop, and search.
       Every request but `hello` must carry `Frazy-Api: 1`, or it is refused (426). One hub per folder (`hub.lock`); a
       socket file left by a crashed hub is replaced. Logs hold method, path and status only
-    - **Saving:** a new chat is a ChatRecall chat with source `frazy` (provisional until ChatRecall change 6, in 3b),
+    - **Saving:** a new chat is a ChatRecall chat with source `frazy` (known to ChatRecall since its core `v0.1.0-alpha.3`),
       written through the core's `sync_conversation`; the user's message is saved before the reply starts, the
       reply when it ends. A stopped reply keeps what was written, marked `"frazy": {"stopped": true}`; an app that
       goes away mid-reply stops it the same way. One reply at a time; its chat can't be deleted meanwhile. Imported
@@ -466,7 +466,18 @@ switching to Remote offers to erase the device's copy, and switching to Own copy
   - **3b — Chat, saved into the archive:** streamed replies, Stop, a chat list, new chat, rename, delete (the core's real
     erase), and incognito chats that are never written. Messages are saved through the core as the app's own source,
     which needs ChatRecall change 6 (the source name, and how the recall tools' app filter and descriptions name it).
-    **Done when:** chats survive a restart, and a deleted one leaves nothing behind
+    **Done when:** chats survive a restart, a deleted one leaves nothing behind, and an incognito one never touches the disk
+
+    In three parts: ChatRecall knows Frazy by name (done, core `v0.1.0-alpha.3`), the hub, then the chat screen.
+
+    **The hub's part, built 2026-12-26, on the Mac:**
+    - **Renaming** a chat Frazy wrote (`PATCH /v1/chats/{id}`), also while its reply is written; it keeps its place in the
+      list. Imported chats keep their names
+    - **Private chats** (`/v1/private`, the app's name for incognito) live only in the hub's memory. They go when closed,
+      with the last window (even if the hub keeps running), and when the hub stops; the log doesn't mention them
+    - **Checked** by searching every file of the data folder for the chat's words: during a private reply, after it,
+      after closing, and after `kill -9` of the hub, nothing; the same search does find a saved chat and its draft, and
+      nothing of that one after it's deleted. Also with the real engine, whose log stays clean too
   - **3c — Recall built in:** the model gets the core's tool definitions through llama-server's tool calling; the opt-in
     tools (save, export) ask for approval in the app; under a reply, an "it remembered this" line from `run_detailed`; the
     app's instructions tell small models to look things up. First check: which candidate models make reliable tool calls

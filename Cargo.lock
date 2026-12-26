@@ -302,8 +302,8 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "chatrecall-core"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/samfrazier/ChatRecall?tag=v0.1.0-alpha.2#d53512e70c0270b044e2aad81c896ab759e11dbb"
+version = "0.1.0-alpha.3"
+source = "git+https://github.com/samfrazier/ChatRecall?tag=v0.1.0-alpha.3#5ab3034aa604b8804d42194a03f6c13994f90f56"
 dependencies = [
  "chrono",
  "libc",

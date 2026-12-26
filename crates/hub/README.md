@@ -16,7 +16,9 @@ target/release/frazy-hub-client hello
 target/release/frazy-hub-client new
 target/release/frazy-hub-client send 1 "Name two herbs that grow on a windowsill."
 target/release/frazy-hub-client search herbs
+target/release/frazy-hub-client rename 1 "Windowsill herbs"
 target/release/frazy-hub-client delete 1
+target/release/frazy-hub-client private     # a private chat; then private-send ID TEXT and private-close ID
 kill %1                                     # SIGTERM: stops the engine, removes the socket
 ```
 
@@ -38,6 +40,16 @@ replaces an older one, and connects again after a crash; `frazy-hub-client app -
 off by a crash is kept in `run/reply.draft` and saved by the next hub. `frazy-hub` exits 0 after a normal stop, 1 if it
 can't start (the reason is in `run/problem.txt`) and 3 if another hub has the folder; with `--login-item` always 0, so
 that macOS restarts it only after a crash. `run/hub.log` is its log.
+
+**Private chats** (`src/private.rs`) are held in the hub's memory and nowhere else: not in the archive, not in
+`run/reply.draft`, and not in the log, which doesn't even say that there was one. They are gone when closed, when the
+last window closes (also with `keep_running` on), and when the hub stops or crashes. Two limits, as with a private
+browser window: `llama-server` can keep the last chats it read in its own memory until it unloads, and the system can
+move any program's memory to its swap file.
+
+**Renaming** is for Frazy's own chats; an imported one keeps its name, which the next import would bring back. A renamed
+chat keeps its place in the list. ChatRecall's marker works here too: a title that starts with 🕶 or contains
+`[incognito]` keeps a saved chat out of recall.
 
 **API v1** is listed at the top of `src/hub.rs`. Every request but `GET /v1/hello` and `POST /v1/hub/stop` carries `Frazy-Api: 1`; a
 different version is refused (426) so an app and a hub of different versions never half-work together. Replies

@@ -298,3 +298,37 @@ fn settings_are_checked_and_a_damaged_file_stops_the_hub() {
     });
     assert!(bound.err().unwrap().to_string().contains("damaged"));
 }
+
+#[test]
+fn private_chats_go_with_the_last_window_even_if_the_hub_stays() {
+    let t = start(false, timing(NEVER, NEVER));
+    t.c.change_settings(&json!({ "keep_running": true }))
+        .unwrap();
+    let (one, two) = (t.c.open_window().unwrap(), t.c.open_window().unwrap());
+    let id = t.c.create_private().unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (c, (tx, rx)) = (t.c.clone(), mpsc::channel());
+    let reply = std::thread::spawn(move || {
+        c.private_reply(&id, "Tell it slowly.", |e, _| {
+            if e == "token" {
+                let _ = tx.send(());
+            }
+        })
+    });
+    rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    let open = || t.c.private_chats().unwrap().as_array().unwrap().len();
+    drop(one);
+    std::thread::sleep(SHORT);
+    assert_eq!(open(), 1, "another window is still open");
+    drop(two);
+    wait("the private chat to go", || open() == 0);
+    assert_eq!(reply.join().unwrap().unwrap().0, "error");
+    assert!(t.answering());
+
+    // One that was asked for as the last window went isn't there for the next.
+    t.c.create_private().unwrap();
+    let _next = t.c.open_window().unwrap();
+    assert_eq!(open(), 0);
+}

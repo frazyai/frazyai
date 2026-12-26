@@ -44,6 +44,10 @@ fn io_err(e: impl std::fmt::Display) -> Error {
     }
 }
 
+fn private_path(id: &str) -> String {
+    format!("/v1/private/{}", percent_encode(id))
+}
+
 /// One answer: status, then the body, still to be read.
 struct Answer {
     status: u16,
@@ -136,6 +140,30 @@ impl Client {
         self.json("GET", &format!("/v1/chats/{id}"), None)
     }
 
+    /// Give a chat of Frazy's own a new title; returns the chat.
+    pub fn rename(&self, id: i64, title: &str) -> Result<Value> {
+        let body = json!({ "title": title });
+        self.json("PATCH", &format!("/v1/chats/{id}"), Some(&body))
+    }
+
+    /// The open private chats (kept only in the hub's memory).
+    pub fn private_chats(&self) -> Result<Value> {
+        self.json("GET", "/v1/private", None)
+    }
+
+    pub fn create_private(&self) -> Result<Value> {
+        self.json("POST", "/v1/private", None)
+    }
+
+    pub fn private_chat(&self, id: &str) -> Result<Value> {
+        self.json("GET", &private_path(id), None)
+    }
+
+    /// Close a private chat: it's gone, with the reply being written in it.
+    pub fn close_private(&self, id: &str) -> Result<Value> {
+        self.json("DELETE", &private_path(id), None)
+    }
+
     pub fn delete(&self, id: i64) -> Result<Value> {
         self.json("DELETE", &format!("/v1/chats/{id}"), None)
     }
@@ -195,13 +223,28 @@ impl Client {
         &self,
         id: i64,
         content: &str,
+        on_event: impl FnMut(&str, &Value),
+    ) -> Result<(String, Value)> {
+        self.follow_reply(&format!("/v1/chats/{id}/reply"), content, on_event)
+    }
+
+    /// Like [`Client::reply`], in a private chat.
+    pub fn private_reply(
+        &self,
+        id: &str,
+        content: &str,
+        on_event: impl FnMut(&str, &Value),
+    ) -> Result<(String, Value)> {
+        self.follow_reply(&(private_path(id) + "/reply"), content, on_event)
+    }
+
+    fn follow_reply(
+        &self,
+        path: &str,
+        content: &str,
         mut on_event: impl FnMut(&str, &Value),
     ) -> Result<(String, Value)> {
-        let mut a = self.send(
-            "POST",
-            &format!("/v1/chats/{id}/reply"),
-            Some(&json!({ "content": content })),
-        )?;
+        let mut a = self.send("POST", path, Some(&json!({ "content": content })))?;
         if a.status >= 400 {
             let mut text = String::new();
             a.body.read_to_string(&mut text).map_err(io_err)?;
