@@ -136,6 +136,30 @@ fn the_hub_with_the_real_engine() {
             .is_empty()
     );
 
+    // A private chat: the real engine writes nothing of it into its log or anywhere else in the data folder.
+    let private = c.create_private().unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (event, _) = c
+        .private_reply(
+            &private,
+            "Spell the word marmalade, then explain it in one sentence.",
+            |_, _| {},
+        )
+        .unwrap();
+    assert_eq!(event, "done");
+    let run = home.join("run");
+    assert!(run.join("llama-server.log").is_file(), "the engine's log");
+    for dir in [&home, &run] {
+        for file in std::fs::read_dir(dir).unwrap().flatten() {
+            let bytes = std::fs::read(file.path()).unwrap_or_default();
+            let text = String::from_utf8_lossy(&bytes).to_lowercase();
+            assert!(!text.contains("marmalade"), "{}", file.path().display());
+        }
+    }
+    c.close_private(&private).unwrap();
+
     // Log-out: the hub stops the engine and takes its socket away.
     common::log_out(&hub);
     let status = hub.wait().unwrap();

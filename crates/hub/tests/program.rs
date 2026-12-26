@@ -298,3 +298,86 @@ fn a_login_item_that_keeps_crashing_gives_up() {
     // Opening the app tries again.
     s.launcher().connect().unwrap();
 }
+
+/// The files under `dir` that hold `text`. (On Windows a file another process has locked can't be read; those hold
+/// no text.)
+fn files_with(dir: &Path, text: &str) -> Vec<PathBuf> {
+    let mut found = vec![];
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(files_with(&path, text));
+        } else if path.is_file()
+            && let Ok(bytes) = std::fs::read(&path)
+            && (bytes.windows(text.len())).any(|w| w.eq_ignore_ascii_case(text.as_bytes()))
+        {
+            found.push(path);
+        }
+    }
+    found
+}
+
+#[test]
+fn a_private_chat_never_reaches_the_disk() {
+    let s = sandbox();
+    let (mut hub, c) = s.hub(&[]);
+    // First: this way of looking finds a saved chat, both in the archive and in the draft of its reply.
+    let (id, saved) = slow_reply(&c);
+    assert!(!files_with(&s.home(), SECRET).is_empty());
+    assert_eq!(files_with(&s.home(), "word word"), [s.draft()]);
+    c.stop().unwrap();
+    while saved.recv().is_ok() {}
+    c.rename(id, &format!("Seville {SECRET}")).unwrap();
+    c.delete(id).unwrap();
+    assert_eq!(files_with(&s.home(), SECRET), [] as [PathBuf; 0]);
+    assert_eq!(files_with(&s.home(), "Seville"), [] as [PathBuf; 0]);
+
+    let private = c.create_private().unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let nowhere = |when: &str| {
+        for text in [SECRET, "word word", private.as_str(), "private"] {
+            assert_eq!(files_with(&s.home(), text), [] as [PathBuf; 0], "{when}");
+        }
+    };
+    let ask = format!("Tell it slowly, {SECRET}.");
+    let mut n = 0;
+    c.private_reply(&private, &ask, |e, _| {
+        if e == "token" {
+            n += 1;
+            if n == 5 {
+                nowhere("while its reply is written");
+                c.stop().unwrap();
+            }
+        }
+    })
+    .unwrap();
+    assert!(n >= 5);
+    nowhere("once it has a reply");
+    c.close_private(&private).unwrap();
+    assert_eq!(c.private_chat(&private).unwrap_err().status, 404);
+    nowhere("once it is closed");
+
+    // A hub killed in the middle of one leaves nothing, and the next knows nothing.
+    let id = c.create_private().unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (c2, (tx, rx)) = (c.clone(), mpsc::channel());
+    std::thread::spawn(move || {
+        let _ = c2.private_reply(&id, &ask, |_, _| {
+            let _ = tx.send(());
+        });
+    });
+    for _ in 0..6 {
+        rx.recv_timeout(LONG).unwrap();
+    }
+    hub.kill().unwrap();
+    hub.wait().unwrap();
+    nowhere("after a crash");
+    let (_hub, c) = s.hub(&[]);
+    assert_eq!(c.private_chats().unwrap(), serde_json::json!([]));
+    assert_eq!(c.chats().unwrap(), serde_json::json!([]));
+    nowhere("in the next hub");
+}
