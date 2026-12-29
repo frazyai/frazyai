@@ -1,194 +1,116 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <script lang="ts">
   import { onMount } from "svelte";
-  import { followConnection, startEngine, tryAgain, type Connection } from "./hub";
+  import ChatList from "./ChatList.svelte";
+  import Conversation from "./Conversation.svelte";
+  import Peak from "./Peak.svelte";
+  import { Chats, sentence } from "./chats.svelte";
+  import * as hub from "./hub";
 
-  type Light = "busy" | "good" | "off" | "bad";
-  type Line = { light: Light; text: string; detail?: string };
-
-  let connection = $state<Connection>({ state: "connecting" });
-  let engine = $state<Line>({ light: "off", text: "Waiting for the hub" });
-
-  /** Problems come without a capital letter, some of them starting with a file's path. */
-  const sentence = (problem: string) => problem.charAt(0).toUpperCase() + problem.slice(1);
-
-  const hub = $derived.by((): Line => {
-    switch (connection.state) {
-      case "connecting":
-        return { light: "busy", text: "Starting…" };
-      case "connected":
-        return { light: "good", text: "Running", detail: `Version ${connection.version}` };
-      case "failed":
-        return { light: "bad", text: "Not running", detail: sentence(connection.problem) };
-    }
-  });
-
-  // Each connection has its own number: an answer that belongs to an earlier one is ignored.
-  let current = 0;
-
-  async function onConnection(now: Connection) {
-    connection = now;
-    const mine = ++current;
-    if (now.state !== "connected") {
-      engine = { light: "off", text: "Waiting for the hub" };
-      return;
-    }
-    await start(mine);
-  }
-
-  async function start(mine: number) {
-    engine = { light: "busy", text: "Starting…" };
-    let line: Line;
-    try {
-      const { model } = await startEngine();
-      line = model
-        ? { light: "good", text: "Ready", detail: model }
-        : { light: "off", text: "No model yet", detail: "The engine starts once a model is chosen." };
-    } catch (e) {
-      line = { light: "bad", text: "Didn’t start", detail: sentence(String(e)) };
-    }
-    if (mine === current) engine = line;
-  }
+  const chats = new Chats(hub);
+  /** In a narrow window the list is hidden until it's asked for. */
+  let listOpen = $state(false);
 
   onMount(() => {
-    const following = followConnection(onConnection);
-    following.catch((e) => (connection = { state: "failed", problem: String(e) }));
+    const following = hub.followConnection((now) => void chats.onConnection(now));
+    following.catch((e) => (chats.connection = { state: "failed", problem: String(e) }));
     return () => void following.then((stop) => stop());
   });
 </script>
 
-{#snippet row(name: string, line: Line)}
-  <div class="row">
-    <dt>{name}</dt>
-    <dd>
-      <span class="light {line.light}" aria-hidden="true"></span>
-      <div>
-        {line.text}
-        {#if line.detail}<p>{line.detail}</p>{/if}
-      </div>
-    </dd>
-  </div>
-{/snippet}
+<svelte:window onkeydown={(e) => e.key === "Escape" && (listOpen = false)} />
 
-<main>
-  <h1>Frazy</h1>
-  <dl aria-live="polite">
-    {@render row("Hub", hub)}
-    {@render row("Engine", engine)}
-  </dl>
-  {#if connection.state === "failed"}
-    <button onclick={() => tryAgain()}>Try again</button>
-  {:else if engine.light === "bad"}
-    <button onclick={() => start(current)}>Try again</button>
-  {/if}
-</main>
+{#if chats.connection.state === "failed" || !chats.loaded}
+  <main class="start" aria-live="polite">
+    <div class="peak"><Peak /></div>
+    {#if chats.connection.state === "failed"}
+      <h1>Frazy didn’t start</h1>
+      <p>{sentence(chats.connection.problem)}</p>
+      <button class="button main" onclick={() => hub.tryAgain()}>Try again</button>
+    {:else if chats.problem}
+      <h1>Your chats didn’t open</h1>
+      <p>{chats.problem}</p>
+    {:else}
+      <p>Starting…</p>
+    {/if}
+  </main>
+{:else}
+  <div class={["app", { listOpen }]}>
+    <div class="list"><ChatList {chats} onopen={() => (listOpen = false)} /></div>
+    <!-- Escape does the same, and so does opening a chat. -->
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+    <div class="shade" onclick={() => (listOpen = false)}></div>
+    <Conversation {chats} onlist={() => (listOpen = true)} />
+  </div>
+{/if}
 
 <style>
-  main {
-    min-height: 100vh;
+  .start {
+    height: 100%;
     display: grid;
-    place-content: center;
+    align-content: center;
     justify-items: center;
-    gap: 28px;
+    gap: 14px;
     padding: 32px;
+    overflow-y: auto;
+    text-align: center;
+    color: var(--soft);
   }
-
-  h1 {
-    margin: 0;
-    font-size: 34px;
-    font-weight: 650;
-    letter-spacing: -0.02em;
-  }
-
-  dl {
-    width: min(420px, 100vw - 64px);
-    margin: 0;
-    border: 1px solid var(--line);
-    border-radius: 12px;
-    background: var(--raised);
-  }
-
-  .row {
-    display: grid;
-    grid-template-columns: 84px 1fr;
-    padding: 14px 18px;
-  }
-
-  .row + .row {
-    border-top: 1px solid var(--line);
-  }
-
-  dt {
-    color: var(--quiet);
-  }
-
-  dd {
-    display: flex;
-    gap: 10px;
-    margin: 0;
-    min-width: 0;
-  }
-
-  dd > div {
-    min-width: 0;
-  }
-
-  p {
-    margin: 2px 0 0;
-    color: var(--quiet);
-    font-size: 13px;
+  .start p {
+    max-width: 32em;
     overflow-wrap: anywhere;
   }
-
-  .light {
-    flex: none;
-    width: 9px;
-    height: 9px;
-    margin-top: 6px;
-    border-radius: 50%;
-    background: var(--off);
+  h1 {
+    font-size: 28px;
+    line-height: 1.15;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+  }
+  .peak {
+    width: 150px;
+    margin-bottom: 14px;
+  }
+  .start .button {
+    margin-top: 10px;
   }
 
-  .good {
-    background: var(--good);
+  .app {
+    position: relative;
+    height: 100%;
+    display: grid;
+    grid-template-columns: 256px minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
+  .list {
+    min-height: 0;
+  }
+  .shade {
+    display: none;
   }
 
-  .bad {
-    background: var(--bad);
-  }
-
-  .busy {
-    background: var(--busy);
-    animation: breathe 1.2s ease-in-out infinite alternate;
-  }
-
-  @keyframes breathe {
-    to {
-      opacity: 0.35;
+  @media (max-width: 640px) {
+    .app {
+      grid-template-columns: minmax(0, 1fr);
     }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .busy {
-      animation: none;
+    .list {
+      position: absolute;
+      z-index: 3;
+      inset: 0 auto 0 0;
+      width: min(280px, 85%);
+      visibility: hidden;
+      transform: translateX(-100%);
+      transition: 0.18s;
     }
-  }
-
-  button {
-    padding: 7px 16px;
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    background: var(--raised);
-    color: inherit;
-    font: inherit;
-  }
-
-  button:hover {
-    border-color: var(--quiet);
-  }
-
-  button:focus-visible {
-    outline: 2px solid var(--busy);
-    outline-offset: 2px;
+    .listOpen .list {
+      visibility: visible;
+      transform: none;
+    }
+    .listOpen .shade {
+      display: block;
+      position: absolute;
+      z-index: 2;
+      inset: 0;
+      background: #0006;
+    }
   }
 </style>

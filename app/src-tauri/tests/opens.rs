@@ -159,6 +159,11 @@ fn without_a_model_the_app_opens_and_starts_no_engine() {
     wait("the page to ask", Duration::from_secs(60), || {
         app.log().contains("GET /v1/engine 200")
     });
+    wait(
+        "the page to list the chats",
+        Duration::from_secs(10),
+        || app.log().contains("GET /v1/chats 200"),
+    );
     std::thread::sleep(Duration::from_millis(500));
     assert!(!app.log().contains("/v1/engine/start"));
     app.crash();

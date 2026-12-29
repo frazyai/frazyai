@@ -478,6 +478,17 @@ switching to Remote offers to erase the device's copy, and switching to Own copy
     - **Checked** by searching every file of the data folder for the chat's words: during a private reply, after it,
       after closing, and after `kill -9` of the hub, nothing; the same search does find a saved chat and its draft, and
       nothing of that one after it's deleted. Also with the real engine, whose log stays clean too
+
+    **The chat screen, built 2026-12-29, on the Mac:**
+    - **Chats** by day in a list beside the open one, with new, rename and delete (which asks first). Replies appear as
+      they're written, and Stop keeps what's there. A reply goes on while another chat is open, and the page says so
+    - **Private chats** look different: a solid bar on top and a dashed message box
+    - **Imported chats** can be read and deleted, not continued or renamed
+    - **Formatting** (headings, lists, bold, code) is our own small parser that never makes HTML. Links and pictures are
+      shown as text, so a reply can't make the app load anything
+    - **Checked** in the built app with a real model, on a sandbox: a chat survived quitting and reopening; after
+      deleting it, no file in the data folder had its words; a private chat's words were in no file while it was open or
+      after. Windows and Linux are checked in CI only, up to the page listing the chats
   - **3c — Recall built in:** the model gets the core's tool definitions through llama-server's tool calling; the opt-in
     tools (save, export) ask for approval in the app; under a reply, an "it remembered this" line from `run_detailed`; the
     app's instructions tell small models to look things up. First check: which candidate models make reliable tool calls

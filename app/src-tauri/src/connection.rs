@@ -41,7 +41,7 @@ impl Hub {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn client(&self) -> Result<Client, String> {
+    pub fn client(&self) -> Result<Client, String> {
         self.lock()
             .1
             .clone()

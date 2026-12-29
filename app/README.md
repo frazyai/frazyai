@@ -1,8 +1,8 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # The app
 
-Frazy's window ([ROADMAP → Step 3](../ROADMAP.md)): Tauri 2, with the screens in Svelte and TypeScript. For now it
-starts the hub and the engine and shows how they are; chatting comes with Step 3b.
+Frazy's window ([ROADMAP → Step 3](../ROADMAP.md)): Tauri 2, with the screens in Svelte and TypeScript. It starts
+the hub and the engine, and is where you chat: saved chats, and private ones that are never written to disk.
 
 ```sh
 cd app
@@ -26,7 +26,11 @@ open -n ../target/release/bundle/macos/Frazy.app --env FRAZY_HOME=/tmp/frazy-try
 
 | | |
 |---|---|
-| `src/` | the page: `App.svelte`, and `hub.ts` with everything it can ask for |
+| `src/App.svelte` | the page: `ChatList.svelte` beside `Conversation.svelte` |
+| `src/chats.svelte.ts` | what the page knows and does: the chats, the open one, the reply being written |
+| `src/hub.ts` | everything the page can ask the app for |
+| `src/markdown.ts`, `Reply.svelte` | a reply's formatting. It never becomes HTML, and links and pictures stay text |
+| `src-tauri/src/chats.rs` | the chat commands, passed on to the hub |
 | `src-tauri/src/connection.rs` | starts or finds the hub through its `Launcher`, stays connected, and answers the page |
 | `src-tauri/src/helpers.rs` | where the hub and the engine are: `Contents/Helpers` on macOS, the app's resources elsewhere |
 | `stage.sh` | puts those two together for the bundle |
@@ -37,10 +41,10 @@ connection; 5 seconds later the hub stops the engine and itself (30 seconds if t
 **What the page may do:** talk to the app, and nothing else. Its content security policy allows no other address, and
 its web view keeps nothing on disk.
 
-**Tests:** `cargo test -p frazy-app`, and with a built app (it opens windows for about half a minute):
+**Tests:** `npm test` (the page's logic and the formatting), `cargo test -p frazy-app`, and with a built app (it opens windows for about half a minute):
 
 ```sh
 cargo test -p frazy-app --test opens -- --ignored --nocapture
 ```
 
-`.github/workflows/app.yml` builds the app and runs both on macOS, Linux and Windows.
+`.github/workflows/app.yml` builds the app and runs them all on macOS, Linux and Windows.
