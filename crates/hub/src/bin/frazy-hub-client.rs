@@ -2,8 +2,11 @@
 //! `frazy-hub-client`: try the hub by hand.
 //!
 //!   frazy-hub-client [--data-folder PATH] hello | chats | new [TITLE] | show ID | send ID TEXT | stop
-//!                    | search QUERY | delete ID | engine
+//!                    | search QUERY | rename ID TITLE | delete ID | engine
+//!                    | private | private-send ID TEXT | private-close ID
 //!                    | settings [JSON] | window | app [JOB] [-- HUB ARGS] | stop-hub
+//!
+//! `private` opens a private chat (kept only in the hub's memory) and prints its ID.
 //!
 //! `app` plays the app: it starts the `frazy-hub` beside it (or the Login Item JOB, e.g. `gui/501/ai.frazy.hub`) if
 //! none runs, replaces an older one, and connects again when the hub restarts. `settings` shows the settings, or changes the ones named, e.g. `settings '{"keep_running": true}'`. `window`
@@ -19,13 +22,20 @@ use serde_json::Value;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: frazy-hub-client [--data-folder PATH] hello | chats | new [TITLE] | show ID | send ID TEXT | stop | search QUERY | delete ID | engine | settings [JSON] | window | app [JOB] [-- HUB ARGS] | stop-hub"
+        "usage: frazy-hub-client [--data-folder PATH] hello | chats | new [TITLE] | show ID | send ID TEXT | stop | search QUERY | rename ID TITLE | delete ID | private | private-send ID TEXT | private-close ID | engine | settings [JSON] | window | app [JOB] [-- HUB ARGS] | stop-hub"
     );
     std::process::exit(2)
 }
 
 fn print(v: &Value) {
     println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
+}
+
+fn print_token(event: &str, data: &Value) {
+    if event == "token" {
+        print!("{}", data["text"].as_str().unwrap_or(""));
+        let _ = std::io::stdout().flush();
+    }
 }
 
 fn main() {
@@ -49,6 +59,7 @@ fn main() {
     let id =
         |s: Option<&String>| -> i64 { s.and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()) };
     let a: Vec<&String> = args.iter().collect();
+    let text = |n: usize| -> &str { a.get(n).map(|s| s.as_str()).unwrap_or_else(|| usage()) };
     let result = match a.first().map(|s| s.as_str()) {
         Some("hello") => c.hello().map(|v| print(&v)),
         Some("chats") => c.chats().map(|v| {
@@ -81,15 +92,15 @@ fn main() {
         }),
         Some("send") => {
             let chat = id(a.get(1).copied());
-            let text = a.get(2).map(|s| s.as_str()).unwrap_or_else(|| usage());
-            c.reply(chat, text, |event, data| {
-                if event == "token" {
-                    print!("{}", data["text"].as_str().unwrap_or(""));
-                    let _ = std::io::stdout().flush();
-                }
-            })
-            .map(|(event, data)| println!("\n--- {event}: {data}"))
+            c.reply(chat, text(2), print_token)
+                .map(|(event, data)| println!("\n--- {event}: {data}"))
         }
+        Some("private") => c.create_private().map(|v| print(&v)),
+        Some("private-send") => c
+            .private_reply(text(1), text(2), print_token)
+            .map(|(event, data)| println!("\n--- {event}: {data}")),
+        Some("private-close") => c.close_private(text(1)).map(|v| print(&v)),
+        Some("rename") => c.rename(id(a.get(1).copied()), text(2)).map(|v| print(&v)),
         Some("stop") => c.stop().map(|v| print(&v)),
         Some("search") => c
             .search(a.get(1).map(|s| s.as_str()).unwrap_or_else(|| usage()), 20)

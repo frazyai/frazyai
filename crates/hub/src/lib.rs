@@ -6,6 +6,7 @@
 //! - [`hub`]: the single-instance lock, the socket, and API v1 (chats, a streamed reply, stop, search, delete)
 //! - [`settings`]: the settings file, changed through the hub
 //! - [`draft`]: the reply being written, safe from a crash
+//! - [`private`]: private chats, only ever in memory
 //! - [`starts`]: no endless restarts; [`log`]: what happened, never what was said
 //! - [`launcher`]: the app's side: find, start, replace and come back to the hub
 //! - [`http`]: the small HTTP/1.1 spoken on the socket
@@ -17,5 +18,6 @@ pub mod http;
 pub mod hub;
 pub mod launcher;
 pub mod log;
+pub mod private;
 pub mod settings;
 pub mod starts;

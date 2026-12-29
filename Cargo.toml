@@ -13,7 +13,7 @@ publish = false
 
 [workspace.dependencies]
 # ChatRecall's core: the archive, search and memory tools. Changes are made in ChatRecall and picked up by moving the tag.
-chatrecall-core = { git = "https://github.com/samfrazier/ChatRecall", tag = "v0.1.0-alpha.2", features = ["serde"] }
+chatrecall-core = { git = "https://github.com/samfrazier/ChatRecall", tag = "v0.1.0-alpha.3", features = ["serde"] }
 libc = "0.2.191"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"

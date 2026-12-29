@@ -10,8 +10,14 @@
 //! | `GET /v1/chats` | every chat with its message count, most recent first |
 //! | `POST /v1/chats` `{"title"?}` | a new, empty chat |
 //! | `GET /v1/chats/{id}` | the chat and its messages |
+//! | `PATCH /v1/chats/{id}` `{"title"}` | renames a chat of Frazy's own; answers with the chat. It keeps its place in the list |
 //! | `DELETE /v1/chats/{id}` | deletes it for good (the core's erase) |
 //! | `POST /v1/chats/{id}/reply` `{"content"}` | saves the message, then streams the model's reply as events: `start`, `token` (`{"text"}`), then `done` (`{"stopped", "message_id", "tokens_per_second"}`) or `error` |
+//! | `GET /v1/private` | the open private chats ([`crate::private`]), like `GET /v1/chats` |
+//! | `POST /v1/private` | a new private chat; its ID is text |
+//! | `GET /v1/private/{id}` | the private chat and its messages |
+//! | `DELETE /v1/private/{id}` | closes it: it's forgotten, with the reply being written in it |
+//! | `POST /v1/private/{id}/reply` `{"content"}` | like a saved chat's, but nothing is saved |
 //! | `POST /v1/reply/stop` | stops the reply being written (what was written so far is saved, marked stopped) |
 //! | `GET /v1/search?q=&limit=` | the user's own keyword search, best first |
 //! | `GET /v1/window` | held open by the app for as long as its window is: one `ready` event, then nothing |
@@ -25,7 +31,8 @@
 //! connection either way) and [`Timing::window_grace`] has passed, unless `keep_running` is on or a reply is still
 //! being written. A hub no window ever opened runs until it's told to stop, unless it was started for one
 //! ([`Config::for_window`]). **When the engine unloads:** after `engine_idle_minutes` without a reply (or since
-//! `POST /v1/engine/start`); the next reply starts it again.
+//! `POST /v1/engine/start`); the next reply starts it again. **When private chats go:** when they're closed, when the
+//! last window has closed (at once, even if the hub keeps running), and when the hub stops.
 use std::fs::File;
 use std::io::Read;
 use std::path::PathBuf;
@@ -45,6 +52,7 @@ use serde_json::{Value, json};
 use crate::draft::{self, Draft};
 use crate::folder::DataFolder;
 use crate::http::{self, Request};
+use crate::private::{self, PrivateChats};
 use crate::settings::{ChangeError, Settings};
 use crate::{log, starts};
 
@@ -58,10 +66,12 @@ pub const VERSION: &str = match option_env!("FRAZY_VERSION") {
 /// How `frazy-hub` exits when another hub has the folder.
 pub const EXIT_ALREADY_RUNNING: i32 = 3;
 pub const API_HEADER: &str = "frazy-api";
-/// The source name of chats the app writes. Provisional: how ChatRecall's recall tools name it (their app
-/// filter and descriptions) is ChatRecall change 6, made in Step 3b.
-pub const SOURCE: &str = "frazy";
+/// The source name of chats the app writes, as ChatRecall's recall tools know it.
+pub const SOURCE: &str = chatrecall_core::tools::FRAZY;
+/// Of a title made from the first message.
 const TITLE_CHARS: usize = 60;
+/// Of a title the user types.
+const MAX_TITLE_CHARS: usize = 200;
 
 pub enum EngineSource {
     /// Start the bundled `llama-server` (in `engine_dir`, with `frazy-engine-guard` where the system needs it) when a reply first
@@ -121,8 +131,14 @@ struct Life {
     stopped: bool,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum ChatId {
+    Saved(i64),
+    Private(String),
+}
+
 struct Reply {
-    chat_id: i64,
+    chat: ChatId,
     canceller: Option<Canceller>,
     stop_requested: bool,
 }
@@ -130,10 +146,12 @@ struct Reply {
 pub struct Hub {
     config: Config,
     archive: Mutex<Archive>,
+    /// `reply` and `life` may be locked while holding it, never the other way round.
+    private: Mutex<PrivateChats>,
     engine: Mutex<Option<Engine>>,
     reply: Mutex<Option<Reply>>,
     settings: Mutex<Settings>,
-    /// Never locked while holding another lock except `archive`; `settings` may be locked while holding it.
+    /// Never locked while holding another lock except `archive` and `private`; `settings` may be locked while holding it.
     life: Mutex<Life>,
     life_changed: Condvar,
     shutting_down: AtomicBool,
@@ -158,10 +176,15 @@ struct Window<'a>(&'a Hub);
 impl Drop for Window<'_> {
     fn drop(&mut self) {
         let grace = self.0.config.timing.window_grace;
+        let mut last = false;
         self.0.update_life(|l| {
             l.windows -= 1;
+            last = l.windows == 0;
             l.stop_at = Some(Instant::now() + grace);
         });
+        if last {
+            self.0.close_all_private();
+        }
     }
 }
 
@@ -270,6 +293,7 @@ fn open(config: Config, lock_file: File) -> Result<Running, String> {
         hub: Arc::new(Hub {
             config,
             archive: Mutex::new(archive),
+            private: Mutex::default(),
             engine: Mutex::new(None),
             reply: Mutex::new(None),
             settings: Mutex::new(settings),
@@ -313,11 +337,36 @@ fn is_hub_stop(path: &str) -> bool {
     path.trim_end_matches('/') == "/v1/hub/stop"
 }
 
+/// Requests about private chats aren't logged at all: the log would tell when there was one.
+fn is_private(path: &str) -> bool {
+    path.split('/').nth(2) == Some("private")
+}
+
 fn stopped_mark() -> Json {
     Json::Object(vec![(
         "frazy".into(),
         Json::Object(vec![("stopped".into(), Json::Bool(true))]),
     )])
+}
+
+fn private_message(
+    role: &'static str,
+    content: String,
+    model: Option<String>,
+    stopped: bool,
+) -> private::Message {
+    private::Message {
+        id: 0, // given when it's added
+        role,
+        content,
+        model,
+        created_at: now_ms(),
+        metadata: if stopped {
+            json!({ "frazy": { "stopped": true } })
+        } else {
+            json!({})
+        },
+    }
 }
 
 fn title_from(text: &str) -> Option<String> {
@@ -327,6 +376,18 @@ fn title_from(text: &str) -> Option<String> {
         t = t.trim_end().to_string() + "…";
     }
     Some(t)
+}
+
+/// A title as the user typed it, on one line. `None` if it's empty.
+fn clean_title(text: &str) -> Result<Option<String>, Fail> {
+    let title = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.chars().count() > MAX_TITLE_CHARS {
+        return Err((
+            400,
+            format!("a title can have at most {MAX_TITLE_CHARS} characters"),
+        ));
+    }
+    Ok(Some(title).filter(|t| !t.is_empty()))
 }
 
 fn to_in(m: &StoredMessage) -> MessageIn {
@@ -342,8 +403,26 @@ fn to_in(m: &StoredMessage) -> MessageIn {
     }
 }
 
+/// A saved chat, to be written back with a change.
+fn conv_in(c: &StoredConversation) -> ConversationIn {
+    ConversationIn {
+        source: c.source.clone(),
+        source_id: c.source_id.clone(),
+        title: c.title.clone(),
+        model: c.model.clone(),
+        system_prompt: c.system_prompt.clone(),
+        created_at: c.created_at,
+        updated_at: c.updated_at,
+        metadata: c.metadata.clone(),
+    }
+}
+
 /// An error answer: (HTTP status, message).
 type Fail = (u16, String);
+
+fn no_private() -> Fail {
+    (404, "that private chat is closed".into())
+}
 
 fn internal(e: impl std::fmt::Display) -> Fail {
     (500, e.to_string())
@@ -502,8 +581,16 @@ impl Hub {
 
     /// Hold the connection open until the app's end closes.
     fn window(&self, conn: &mut Stream) -> Result<(), Fail> {
-        self.update_life(|l| l.windows += 1);
+        let mut first = false;
+        self.update_life(|l| {
+            first = l.windows == 0;
+            l.windows += 1;
+        });
         let _open = Window(self);
+        if first {
+            // One that was asked for just as the last window went away.
+            self.close_all_private();
+        }
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err((503, "the hub is stopping: start it again".into()));
         }
@@ -569,7 +656,9 @@ impl Hub {
         } else {
             &req.path
         };
-        log::write(&format!("{} {path} {status}", req.method));
+        if !is_private(&req.path) {
+            log::write(&format!("{} {path} {status}", req.method));
+        }
         if status == 200 && req.method == "POST" && is_hub_stop(&req.path) {
             drop(conn); // answered
             self.shutdown();
@@ -599,25 +688,52 @@ impl Hub {
         }
         let id = |s: &str| s.parse::<i64>().map_err(|_| (404, format!("no chat {s}")));
         let ok = |v: Value| Ok(Some((200, v)));
+        let content = || {
+            let body = req.json().map_err(|e| (400, e))?;
+            match body["content"].as_str() {
+                Some(t) if !t.trim().is_empty() => Ok(t.to_string()),
+                _ => Err((
+                    400,
+                    "`content` is required: the message, as text".to_string(),
+                )),
+            }
+        };
         match (m, parts.as_slice()) {
             ("GET", ["", "v1", "chats"]) => ok(self.chats()?),
             ("POST", ["", "v1", "chats"]) => {
                 let body = req.json().map_err(|e| (400, e))?;
                 let title = match &body["title"] {
                     Value::Null => None,
-                    Value::String(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+                    Value::String(s) => clean_title(s)?,
                     _ => return Err((400, "`title` must be text".into())),
                 };
                 Ok(Some((201, self.create_chat(title)?)))
             }
             ("GET", ["", "v1", "chats", n]) => ok(self.chat(id(n)?)?),
+            ("PATCH", ["", "v1", "chats", n]) => {
+                let body = req.json().map_err(|e| (400, e))?;
+                let title = match body["title"].as_str().map(clean_title).transpose()? {
+                    Some(Some(t)) => t,
+                    _ => return Err((400, "`title` is required: the new name, as text".into())),
+                };
+                ok(self.rename(id(n)?, title)?)
+            }
             ("DELETE", ["", "v1", "chats", n]) => ok(self.delete(id(n)?)?),
             ("POST", ["", "v1", "chats", n, "reply"]) => {
-                let body = req.json().map_err(|e| (400, e))?;
-                let Some(text) = body["content"].as_str().filter(|t| !t.trim().is_empty()) else {
-                    return Err((400, "`content` is required: the message, as text".into()));
-                };
-                self.reply(conn, id(n)?, text)?;
+                self.reply(conn, id(n)?, &content()?)?;
+                Ok(None)
+            }
+            ("GET", ["", "v1", "private"]) => ok(lock(&self.private).list()),
+            ("POST", ["", "v1", "private"]) => {
+                let id = random_hex(8).map_err(internal)?;
+                Ok(Some((201, lock(&self.private).create(id, now_ms()))))
+            }
+            ("GET", ["", "v1", "private", n]) => {
+                ok(lock(&self.private).show(n).ok_or_else(no_private)?)
+            }
+            ("DELETE", ["", "v1", "private", n]) => ok(self.close_private(n)?),
+            ("POST", ["", "v1", "private", n, "reply"]) => {
+                self.private_reply(conn, n, content()?)?;
                 Ok(None)
             }
             ("POST", ["", "v1", "reply", "stop"]) => ok(json!({ "stopped": self.stop_reply() })),
@@ -650,6 +766,12 @@ impl Hub {
                 | ["", "v1", "window" | "settings" | "engine"],
             )
             | (_, ["", "v1", "chats"] | ["", "v1", "chats", _] | ["", "v1", "chats", _, "reply"])
+            | (
+                _,
+                ["", "v1", "private"]
+                | ["", "v1", "private", _]
+                | ["", "v1", "private", _, "reply"],
+            )
             | (_, ["", "v1", "reply", "stop"] | ["", "v1", "search"] | ["", "v1", "hello"]) => {
                 Err((405, format!("{m} isn't used on {}", req.path)))
             }
@@ -709,8 +831,46 @@ impl Hub {
         }))
     }
 
+    fn rename(&self, id: i64, title: String) -> Result<Value, Fail> {
+        let a = lock(&self.archive);
+        let conv = self.find(&a, id)?;
+        if conv.source != SOURCE {
+            return Err((
+                409,
+                format!(
+                    "chat {id} was imported from another app, so it keeps its name; only Frazy's own chats can be renamed"
+                ),
+            ));
+        }
+        let messages = self.current(&a, id)?;
+        // `updated_at` stays, and with it the chat's place in the list.
+        let conv = ConversationIn {
+            title: Some(title),
+            ..conv_in(&conv)
+        };
+        archive::sync_conversation(&a, &conv, &messages, now_ms()).map_err(internal)?;
+        serde_json::to_value(self.find(&a, id)?).map_err(internal)
+    }
+
+    fn close_private(&self, id: &str) -> Result<Value, Fail> {
+        if !lock(&self.private).close(id) {
+            return Err(no_private());
+        }
+        // Its reply has nowhere to go now. (One can't begin any more: that takes the chat.)
+        self.stop_reply_if(|chat| matches!(chat, ChatId::Private(p) if p == id));
+        Ok(json!({ "closed": true }))
+    }
+
+    fn close_all_private(&self) {
+        lock(&self.private).close_all();
+        self.stop_reply_if(|chat| matches!(chat, ChatId::Private(_)));
+    }
+
     fn delete(&self, id: i64) -> Result<Value, Fail> {
-        if lock(&self.reply).as_ref().is_some_and(|r| r.chat_id == id) {
+        if lock(&self.reply)
+            .as_ref()
+            .is_some_and(|r| r.chat == ChatId::Saved(id))
+        {
             return Err((
                 409,
                 "a reply is being written in this chat: stop it first".into(),
@@ -734,6 +894,12 @@ impl Hub {
         Ok(json!({ "hits": serde_json::to_value(hits).map_err(internal)? }))
     }
 
+    /// A saved chat's messages, to be written back with a change.
+    fn current(&self, a: &Archive, id: i64) -> Result<Vec<MessageIn>, Fail> {
+        let messages = archive::messages(a, id, false).map_err(internal)?;
+        Ok(messages.iter().map(to_in).collect())
+    }
+
     /// Add one message to a chat the app wrote; returns its ID. The chat's title comes from its first message.
     fn append(
         &self,
@@ -745,11 +911,7 @@ impl Hub {
         metadata: Json,
     ) -> Result<i64, Fail> {
         let now = now_ms();
-        let mut messages: Vec<MessageIn> = archive::messages(a, conv.id, false)
-            .map_err(internal)?
-            .iter()
-            .map(to_in)
-            .collect();
+        let mut messages = self.current(a, conv.id)?;
         let position = messages.iter().map(|m| m.position + 1).max().unwrap_or(0);
         messages.push(MessageIn {
             key: format!("m{position}"),
@@ -765,17 +927,12 @@ impl Hub {
             .title
             .clone()
             .or_else(|| (role == "user").then(|| title_from(content)).flatten());
-        let conv_in = ConversationIn {
-            source: conv.source.clone(),
-            source_id: conv.source_id.clone(),
+        let changed = ConversationIn {
             title,
-            model: conv.model.clone(),
-            system_prompt: conv.system_prompt.clone(),
-            created_at: conv.created_at,
             updated_at: Some(now),
-            metadata: conv.metadata.clone(),
+            ..conv_in(conv)
         };
-        archive::sync_conversation(a, &conv_in, &messages, now).map_err(internal)?;
+        archive::sync_conversation(a, &changed, &messages, now).map_err(internal)?;
         let saved = archive::messages(a, conv.id, false).map_err(internal)?;
         saved
             .iter()
@@ -831,8 +988,14 @@ impl Hub {
 
     /// Stop the reply being written, if any. True if there was one.
     fn stop_reply(&self) -> bool {
+        self.stop_reply_if(|_| true)
+    }
+
+    fn stop_reply_if(&self, wanted: impl Fn(&ChatId) -> bool) -> bool {
         let mut slot = lock(&self.reply);
-        let Some(r) = slot.as_mut() else { return false };
+        let Some(r) = slot.as_mut().filter(|r| wanted(&r.chat)) else {
+            return false;
+        };
         r.stop_requested = true;
         if let Some(c) = &r.canceller {
             c.cancel();
@@ -853,13 +1016,66 @@ impl Hub {
                     ),
                 ));
             }
-            let claimed = self.claim_reply(id)?;
+            let claimed = self.claim_reply(ChatId::Saved(id))?;
             self.recover_draft(&a)?; // one that couldn't be saved before, ahead of writing the next
             self.append(&a, &conv, "user", text, None, Json::empty_object())?;
             (archive::messages(&a, id, false).map_err(internal)?, claimed)
         };
         let user_message_id = history.last().map(|m| m.id);
-        self.stream_reply(out, id, &history, user_message_id)
+        let messages = history
+            .iter()
+            .filter(|m| matches!(m.role.as_str(), "user" | "assistant" | "system"))
+            .map(|m| json!({ "role": m.role, "content": m.content }))
+            .collect();
+        self.stream_reply(out, &ChatId::Saved(id), messages, user_message_id)
+    }
+
+    fn private_reply(&self, out: &mut Stream, id: &str, text: String) -> Result<(), Fail> {
+        let chat = ChatId::Private(id.into());
+        let (messages, user_message_id, _slot) = {
+            let mut chats = lock(&self.private);
+            chats.messages(id).ok_or_else(no_private)?;
+            let claimed = self.claim_reply(chat.clone())?;
+            let title = title_from(&text);
+            let message = private_message("user", text, None, false);
+            let added = chats.add(id, title, message);
+            let messages = chats.messages(id).unwrap_or_default();
+            let messages = messages
+                .iter()
+                .map(|m| json!({ "role": m.role, "content": m.content }))
+                .collect();
+            (messages, added, claimed)
+        };
+        self.stream_reply(out, &chat, messages, user_message_id)
+    }
+
+    /// Keep a reply that has ended, whole or stopped, where its chat is; returns the message's ID. A 404 if the chat
+    /// is gone.
+    fn keep_reply(
+        &self,
+        chat: &ChatId,
+        text: String,
+        model: String,
+        stopped: bool,
+    ) -> Result<i64, Fail> {
+        match chat {
+            ChatId::Saved(id) => {
+                let metadata = if stopped {
+                    stopped_mark()
+                } else {
+                    Json::empty_object()
+                };
+                let a = lock(&self.archive);
+                let conv = self.find(&a, *id)?;
+                self.append(&a, &conv, "assistant", &text, Some(model), metadata)
+            }
+            ChatId::Private(id) => {
+                let message = private_message("assistant", text, Some(model), stopped);
+                lock(&self.private)
+                    .add(id, None, message)
+                    .ok_or_else(no_private)
+            }
+        }
     }
 
     /// Save a reply that a crash cut off, as a stopped one. Nothing to do if its chat has been deleted since, or if it
@@ -888,7 +1104,7 @@ impl Hub {
         Ok(())
     }
 
-    fn claim_reply(&self, chat_id: i64) -> Result<ReplySlot<'_>, Fail> {
+    fn claim_reply(&self, chat: ChatId) -> Result<ReplySlot<'_>, Fail> {
         {
             let mut slot = lock(&self.reply);
             if self.shutting_down.load(Ordering::SeqCst) {
@@ -901,7 +1117,7 @@ impl Hub {
                 ));
             }
             *slot = Some(Reply {
-                chat_id,
+                chat,
                 canceller: None,
                 stop_requested: false,
             });
@@ -916,24 +1132,23 @@ impl Hub {
     fn stream_reply(
         &self,
         out: &mut Stream,
-        id: i64,
-        history: &[StoredMessage],
+        chat: &ChatId,
+        messages: Vec<Value>,
         user_message_id: Option<i64>,
     ) -> Result<(), Fail> {
         let send =
             |out: &mut Stream, event: &str, data: Value| http::write_event(out, event, &data);
+        let shown_id = match chat {
+            ChatId::Saved(id) => json!(id),
+            ChatId::Private(id) => json!(id),
+        };
         http::start_events(out).map_err(internal)?;
         let mut client_gone = send(
             out,
             "start",
-            json!({ "chat_id": id, "user_message_id": user_message_id }),
+            json!({ "chat_id": shown_id, "user_message_id": user_message_id }),
         )
         .is_err();
-        let messages: Vec<Value> = history
-            .iter()
-            .filter(|m| matches!(m.role.as_str(), "user" | "assistant" | "system"))
-            .map(|m| json!({ "role": m.role, "content": m.content }))
-            .collect();
         let started = self.engine().and_then(|(client, name)| {
             client
                 .chat(Value::Array(messages), self.config.max_tokens, false)
@@ -965,9 +1180,10 @@ impl Hub {
                     if !d.content.is_empty() {
                         reply.push_str(&d.content);
                         // Without a draft (a full disk, say) the reply still works; it's only less safe.
-                        if draft.is_none() {
+                        // A private chat has none: it must never be on disk.
+                        if let (None, ChatId::Saved(id)) = (&draft, chat) {
                             let head = draft::Head {
-                                chat_id: id,
+                                chat_id: *id,
                                 user_message_id: user_message_id.unwrap_or_default(),
                                 model: model_name.clone(),
                             };
@@ -997,24 +1213,17 @@ impl Hub {
         let stopped = !finished;
         let mut message_id = None;
         if !reply.is_empty() {
-            let metadata = if stopped {
-                stopped_mark()
-            } else {
-                Json::empty_object()
-            };
-            let a = lock(&self.archive);
-            let saved = self.find(&a, id).and_then(|conv| {
-                self.append(&a, &conv, "assistant", &reply, Some(model_name), metadata)
-            });
+            let kept = self.keep_reply(chat, reply, model_name, stopped);
             drop(draft);
-            match saved {
+            let gone = matches!(kept, Err((404, _)));
+            match kept {
                 Ok(m) => message_id = Some(m),
-                // Not deleted by this hub (that waits for the reply), but ChatRecall's own tools can.
+                // A saved chat isn't deleted by this hub (that waits for the reply), but ChatRecall's own tools can.
                 Err((404, _)) => failed = Some("this chat was deleted meanwhile".into()),
                 Err((_, e)) => failed = Some(format!("the reply couldn't be saved: {e}")),
             }
             // Saved, or its chat is gone. One that couldn't be saved stays, to be tried again.
-            if message_id.is_some() || self.find(&a, id).is_err_and(|e| e.0 == 404) {
+            if matches!(chat, ChatId::Saved(_)) && (message_id.is_some() || gone) {
                 draft::remove(&runtime);
             }
         }
@@ -1049,5 +1258,16 @@ mod tests {
         let t = title_from(&long).unwrap();
         assert!(t.ends_with('…') && t.chars().count() <= TITLE_CHARS + 1);
         assert_eq!(title_from("   \n "), None);
+    }
+
+    #[test]
+    fn typed_titles_are_one_line_and_not_too_long() {
+        assert_eq!(
+            clean_title(" Herbs\n and  pots ").unwrap().as_deref(),
+            Some("Herbs and pots")
+        );
+        assert_eq!(clean_title(" \n").unwrap(), None);
+        assert!(clean_title(&"é".repeat(MAX_TITLE_CHARS)).is_ok());
+        assert!(clean_title(&"é".repeat(MAX_TITLE_CHARS + 1)).is_err());
     }
 }

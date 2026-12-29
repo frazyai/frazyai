@@ -405,6 +405,9 @@ fn bad_requests_get_clear_answers() {
     assert_eq!(send("POST", "/v1/chats", r#"{"title":5}"#), 400);
     assert_eq!(send("GET", "/v1/search?q=x&limit=0", ""), 400);
     assert_eq!(send("GET", "/v1/chats/abc", ""), 404);
+    assert_eq!(send("PATCH", &format!("/v1/chats/{id}"), "{}"), 400);
+    assert_eq!(send("PATCH", "/v1/private/x", r#"{"title":"y"}"#), 405);
+    assert_eq!(send("GET", "/v1/private/1", ""), 404);
     assert_eq!(send("GET", "/v1/nothing", ""), 404);
     assert_eq!(send("PUT", "/v1/chats", ""), 405);
     assert_eq!(send("GET", &format!("/v1/chats/{id}/reply"), ""), 405);
@@ -434,6 +437,7 @@ fn imported_chats_take_no_new_messages() {
     let err = t.client.reply(id, "Hi", |_, _| {}).unwrap_err();
     assert_eq!(err.status, 409);
     assert!(err.message.contains("imported"));
+    assert_eq!(t.client.rename(id, "Mine").unwrap_err().status, 409);
     assert_eq!(
         t.client.chat(id).unwrap()["conversation"]["title"],
         "From Jan"
@@ -521,4 +525,158 @@ fn a_client_that_leaves_at_once_is_still_heard() {
     wait_until("all 20 chats", || {
         t.client.chats().unwrap().as_array().unwrap().len() == 20
     });
+}
+
+#[test]
+fn renaming_a_chat() {
+    let (engine, _) = fake_engine(200, Duration::from_millis(5));
+    let t = start(engine);
+    let c = &t.client;
+    let new = |title| c.create_chat(title).unwrap()["id"].as_i64().unwrap();
+    let id = new(None);
+    std::thread::sleep(Duration::from_millis(5)); // so the second is newer
+    let newer = new(Some("Pots"));
+    let before = c.chat(id).unwrap();
+
+    let renamed = c.rename(id, "  Balcony\nherbs ").unwrap();
+    assert_eq!(renamed["title"], "Balcony herbs");
+    assert_eq!(
+        renamed["updated_at"], before["conversation"]["updated_at"],
+        "a new name isn't a new message"
+    );
+    let order: Vec<i64> = (c.chats().unwrap().as_array().unwrap().iter())
+        .map(|s| s["conversation"]["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(order, [newer, id]);
+
+    // While a reply is written, and the messages stay as they are.
+    let (mut n, other) = (0, c.clone());
+    c.reply(id, "Which herbs like shade?", |e, _| {
+        if e == "token" {
+            n += 1;
+            if n == 3 {
+                other.rename(id, "Shade").unwrap();
+                other.stop().unwrap();
+            }
+        }
+    })
+    .unwrap();
+    let written = c.chat(id).unwrap();
+    assert_eq!(written["conversation"]["title"], "Shade");
+    assert_eq!(written["messages"].as_array().unwrap().len(), 2);
+    c.rename(id, "Herbs for the north side").unwrap();
+    let after = c.chat(id).unwrap();
+    assert_eq!(after["messages"], written["messages"]);
+    assert_eq!(after["conversation"]["title"], "Herbs for the north side");
+
+    assert_eq!(c.rename(id, "  ").unwrap_err().status, 400);
+    assert_eq!(c.rename(id, &"x".repeat(201)).unwrap_err().status, 400);
+    assert_eq!(c.rename(999, "Nobody").unwrap_err().status, 404);
+    assert_eq!(
+        c.chat(id).unwrap()["conversation"]["title"],
+        "Herbs for the north side"
+    );
+}
+
+#[test]
+fn a_private_chat_from_start_to_close() {
+    let (engine, fake) = fake_engine(6, Duration::ZERO);
+    let t = start(engine);
+    let c = &t.client;
+    let chat = c.create_private().unwrap();
+    let id = chat["id"].as_str().unwrap();
+    assert_eq!(chat["private"], true);
+    let mut tokens = String::new();
+    let (event, done) = c
+        .private_reply(id, "Which tomatoes grow well in pots?", |e, d| match e {
+            "start" => assert_eq!(d["chat_id"], id),
+            "token" => tokens.push_str(d["text"].as_str().unwrap()),
+            _ => {}
+        })
+        .unwrap();
+    assert_eq!((event.as_str(), &done["stopped"]), ("done", &json!(false)));
+    assert_eq!(done["message_id"], 2);
+
+    // It remembers itself, and the model gets the whole chat.
+    c.private_reply(id, "And herbs?", |_, _| {}).unwrap();
+    let sent = fake.requests.lock().unwrap().last().unwrap()["messages"].clone();
+    assert_eq!(sent.as_array().unwrap().len(), 3);
+    assert_eq!(sent[1]["content"], tokens);
+    let shown = c.private_chat(id).unwrap();
+    assert_eq!(
+        shown["conversation"]["title"],
+        "Which tomatoes grow well in pots?"
+    );
+    assert_eq!(shown["messages"].as_array().unwrap().len(), 4);
+    assert_eq!(shown["messages"][1]["content"], tokens);
+    assert_eq!(shown["messages"][1]["model"], "stand-in");
+    let open = c.private_chats().unwrap();
+    assert_eq!(open[0]["conversation"]["id"], id);
+    assert_eq!(open[0]["message_count"], 4);
+
+    // Nothing else knows it.
+    assert_eq!(c.chats().unwrap(), json!([]));
+    assert_eq!(c.search("tomatoes", 10).unwrap()["hits"], json!([]));
+
+    assert_eq!(c.private_reply(id, " ", |_, _| {}).unwrap_err().status, 400);
+    assert_eq!(c.close_private(id).unwrap()["closed"], true);
+    assert_eq!(c.private_chats().unwrap(), json!([]));
+    assert_eq!(c.private_chat(id).unwrap_err().status, 404);
+    assert_eq!(c.close_private(id).unwrap_err().status, 404);
+    assert_eq!(
+        c.private_reply(id, "Hi", |_, _| {}).unwrap_err().status,
+        404
+    );
+    // The next chat isn't told anything of it.
+    let next = c.create_chat(None).unwrap()["id"].as_i64().unwrap();
+    c.reply(next, "Hello", |_, _| {}).unwrap();
+    let sent = fake.requests.lock().unwrap().last().unwrap()["messages"].clone();
+    assert_eq!(sent, json!([{ "role": "user", "content": "Hello" }]));
+}
+
+#[test]
+fn closing_a_private_chat_ends_its_reply_and_no_other() {
+    let (engine, fake) = fake_engine(500, Duration::from_millis(10));
+    let t = start(engine);
+    let c = &t.client;
+    let new = || {
+        c.create_private().unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (a, b) = (new(), new());
+    let mut n = 0;
+    let (event, _) = c
+        .private_reply(&a, "Go on for a while.", |e, _| {
+            if e == "token" {
+                n += 1;
+                match n {
+                    2 => assert_eq!(c.close_private(&b).unwrap()["closed"], true),
+                    20 => assert_eq!(c.close_private(&a).unwrap()["closed"], true),
+                    _ => {}
+                }
+            }
+        })
+        .unwrap();
+    assert_eq!(event, "error", "there is nowhere left to keep it");
+    assert!((20..100).contains(&n), "{n} tokens");
+    wait_until("the stand-in to see the cut", || {
+        fake.cut_off.load(Ordering::SeqCst) == 1
+    });
+    assert_eq!(c.private_chats().unwrap(), json!([]));
+    assert_eq!(c.stop().unwrap()["stopped"], false);
+
+    // Stop keeps what was written, as in a saved chat.
+    let d = new();
+    let (_, done) = c
+        .private_reply(&d, "Go on again.", |e, _| {
+            if e == "token" {
+                c.stop().unwrap();
+            }
+        })
+        .unwrap();
+    assert_eq!(done["stopped"], true);
+    let reply = c.private_chat(&d).unwrap()["messages"][1].clone();
+    assert_eq!(reply["metadata"]["frazy"]["stopped"], true);
 }
