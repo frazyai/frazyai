@@ -61,6 +61,8 @@ jobs:
       # No package runs a script of its own while it's installed.
       - run: npm ci --ignore-scripts
         working-directory: app
+      - run: npm test
+        working-directory: app
       - run: ./stage.sh
         working-directory: app
       - run: npx tauri build ${{ matrix.build }}
