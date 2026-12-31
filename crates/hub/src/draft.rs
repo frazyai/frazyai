@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use frazy_platform::files;
 use serde::{Deserialize, Serialize};
 
+use crate::recall::Used;
+
 pub const FILE_NAME: &str = "reply.draft";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -20,6 +22,9 @@ pub struct Head {
     /// The message this answers. Once something follows that message, the draft is out of date.
     pub user_message_id: i64,
     pub model: String,
+    /// What was looked up for the text so far.
+    #[serde(default)]
+    pub used: Used,
 }
 
 pub struct Draft {
@@ -81,6 +86,10 @@ mod tests {
             chat_id: 3,
             user_message_id: 9,
             model: "m".into(),
+            used: Used {
+                tools: vec!["recall_search".into()],
+                ..Default::default()
+            },
         };
         let mut d = Draft::start(dir.path(), &head).unwrap();
         d.add("Two lines\nand an é").unwrap();
@@ -95,6 +104,13 @@ mod tests {
             .unwrap();
         let (h, text) = left_behind(dir.path()).unwrap();
         assert_eq!((h, text.as_str()), (head, "Two lines\nand an "));
+        // One from before replies looked things up.
+        fs::write(
+            &file,
+            "{\"chat_id\":3,\"user_message_id\":9,\"model\":\"m\"}\nHi",
+        )
+        .unwrap();
+        assert_eq!(left_behind(dir.path()).unwrap().0.used, Used::default());
         fs::write(&file, "{\"chat_id\":").unwrap();
         assert!(left_behind(dir.path()).is_none());
         assert!(!file.exists());

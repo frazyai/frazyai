@@ -69,6 +69,11 @@ fn answer(mut conn: TcpStream, key: &str) -> Option<()> {
             .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
             .ok();
     }
+    if head.starts_with("POST /v1/chat/completions/input_tokens") {
+        return conn
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 21\r\n\r\n{\"input_tokens\": 100}")
+            .ok();
+    }
     let body: serde_json::Value = serde_json::from_slice(&body).ok()?;
     let asked = body["messages"].as_array()?.last()?["content"].as_str()?;
     if asked.contains("crash") {

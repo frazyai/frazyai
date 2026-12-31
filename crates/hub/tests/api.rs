@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The hub's API end to end, through its socket, with a stand-in for `llama-server` (so this runs anywhere, with
 //! no model). The same flow against the real engine and model is in `real_engine.rs`.
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
@@ -20,9 +21,13 @@ const WORDS: [&str; 6] = ["Cherry ", "tomatoes ", "grow ", "well ", "in ", "pots
 
 /// A stand-in `llama-server`: streams `tokens` words, `delay` apart, and notes what it was sent and whether
 /// the reply was cut off.
+type Round = (&'static str, Vec<(&'static str, String)>);
+
 #[derive(Clone, Default)]
 struct Fake {
     requests: Arc<Mutex<Vec<Value>>>,
+    /// The tools to call instead of writing, one round after the other: what to say first, then (name, arguments).
+    calls: Arc<Mutex<VecDeque<Round>>>,
     cut_off: Arc<AtomicUsize>,
 }
 
@@ -68,13 +73,47 @@ fn serve_fake(conn: std::net::TcpStream, f: &Fake, tokens: usize, delay: Duratio
         let _ = w.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
         return;
     }
-    f.requests
-        .lock()
-        .unwrap()
-        .push(serde_json::from_slice(&body).unwrap());
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    if first.starts_with("POST /v1/chat/completions/input_tokens") {
+        // A token for each byte of text.
+        let messages = body["messages"].as_array().unwrap().iter();
+        let n: usize = messages.map(|m| m["content"].as_str().unwrap().len()).sum();
+        let answer = json!({ "input_tokens": n }).to_string();
+        let _ = write!(
+            w,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{answer}",
+            answer.len()
+        );
+        return;
+    }
+    let has_tools = body["tools"].is_array();
+    f.requests.lock().unwrap().push(body);
     let _ = w.write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
     );
+    let round = f.calls.lock().unwrap().pop_front();
+    if let Some((said, calls)) = round.filter(|_| has_tools) {
+        let mut send = |delta: Value, reason: Value| {
+            let chunk = json!({ "choices": [{ "delta": delta, "finish_reason": reason }] });
+            let _ = w.write_all(format!("data: {chunk}\n\n").as_bytes());
+        };
+        send(json!({ "content": said }), Value::Null);
+        for (i, (name, arguments)) in calls.iter().enumerate() {
+            let (a, b) = arguments.split_at(arguments.len() / 2);
+            send(
+                json!({ "tool_calls": [{ "index": i, "id": format!("c{i}"), "type": "function",
+                                         "function": { "name": name, "arguments": a } }] }),
+                Value::Null,
+            );
+            send(
+                json!({ "tool_calls": [{ "index": i, "function": { "arguments": b } }] }),
+                Value::Null,
+            );
+        }
+        send(json!({}), json!("tool_calls"));
+        let _ = w.write_all(b"data: [DONE]\n\n");
+        return;
+    }
     for i in 0..tokens {
         let chunk = json!({ "choices": [{ "delta": { "content": WORDS[i % WORDS.len()] } }] });
         if w.write_all(format!("data: {chunk}\n\n").as_bytes())
@@ -115,6 +154,7 @@ fn start_in(dir: tempfile::TempDir, engine: EngineClient) -> TestHub {
         engine: EngineSource::Attached {
             client: engine,
             model_name: "stand-in".into(),
+            ctx: 8192,
         },
         max_tokens: 64,
         for_window: false,
@@ -199,8 +239,9 @@ fn a_chat_from_start_to_deletion() {
     c.reply(id, "And how often should I water them?", |_, _| {})
         .unwrap();
     let sent = fake.requests.lock().unwrap().last().unwrap()["messages"].clone();
-    assert_eq!(sent.as_array().unwrap().len(), 3);
-    assert_eq!(sent[2]["content"], "And how often should I water them?");
+    assert_eq!(sent.as_array().unwrap().len(), 4);
+    assert_eq!(sent[0]["role"], "system");
+    assert_eq!(sent[3]["content"], "And how often should I water them?");
     assert_eq!(c.chat(id).unwrap()["messages"].as_array().unwrap().len(), 4);
 
     let hits = c.search("tomatoes", 10).unwrap();
@@ -455,6 +496,7 @@ fn one_hub_per_folder_and_the_socket_is_private() {
         engine: EngineSource::Attached {
             client: engine,
             model_name: "x".into(),
+            ctx: 8192,
         },
         max_tokens: 1,
         for_window: false,
@@ -602,6 +644,9 @@ fn a_private_chat_from_start_to_close() {
     let sent = fake.requests.lock().unwrap().last().unwrap()["messages"].clone();
     assert_eq!(sent.as_array().unwrap().len(), 3);
     assert_eq!(sent[1]["content"], tokens);
+    // It looks nothing up.
+    let requests = fake.requests.lock().unwrap().clone();
+    assert!(requests.iter().all(|r| r["tools"].is_null()));
     let shown = c.private_chat(id).unwrap();
     assert_eq!(
         shown["conversation"]["title"],
@@ -631,7 +676,8 @@ fn a_private_chat_from_start_to_close() {
     let next = c.create_chat(None).unwrap()["id"].as_i64().unwrap();
     c.reply(next, "Hello", |_, _| {}).unwrap();
     let sent = fake.requests.lock().unwrap().last().unwrap()["messages"].clone();
-    assert_eq!(sent, json!([{ "role": "user", "content": "Hello" }]));
+    assert_eq!(sent.as_array().unwrap().len(), 2);
+    assert_eq!(sent[1], json!({ "role": "user", "content": "Hello" }));
 }
 
 #[test]
@@ -679,4 +725,209 @@ fn closing_a_private_chat_ends_its_reply_and_no_other() {
     assert_eq!(done["stopped"], true);
     let reply = c.private_chat(&d).unwrap()["messages"][1].clone();
     assert_eq!(reply["metadata"]["frazy"]["stopped"], true);
+}
+
+/// Write a chat into the hub's archive, as if it had been had earlier. Returns its ID.
+fn earlier_chat(t: &TestHub, title: &str, messages: &[&str]) -> i64 {
+    use chatrecall_core::models::{ConversationIn, MessageIn};
+    let a = chatrecall_core::Archive::open(&t.hub.folder().archive().to_string_lossy()).unwrap();
+    let conv = ConversationIn {
+        source: hub::SOURCE.into(),
+        source_id: format!("earlier {title}"),
+        title: Some(title.into()),
+        model: None,
+        system_prompt: None,
+        created_at: Some(1),
+        updated_at: Some(1),
+        metadata: chatrecall_core::json::Json::empty_object(),
+    };
+    let messages: Vec<MessageIn> = messages
+        .iter()
+        .enumerate()
+        .map(|(i, text)| MessageIn {
+            key: format!("m{i}"),
+            position: i as i64,
+            role: if i % 2 == 0 { "user" } else { "assistant" }.into(),
+            content: text.to_string(),
+            thinking: None,
+            model: None,
+            created_at: Some(1),
+            metadata: chatrecall_core::json::Json::empty_object(),
+        })
+        .collect();
+    chatrecall_core::archive::sync_conversation(&a, &conv, &messages, 1)
+        .unwrap()
+        .conversation_id
+}
+
+fn search_for(words: &str) -> (&'static str, String) {
+    ("recall_search", json!({ "query": words }).to_string())
+}
+
+#[test]
+fn a_reply_looks_things_up_in_earlier_chats() {
+    let (engine, fake) = fake_engine(6, Duration::ZERO);
+    let t = start(engine);
+    let c = &t.client;
+    let garden = earlier_chat(
+        &t,
+        "Garden",
+        &[
+            "Which fence for the garden?",
+            "Wood?",
+            "Okay, the willow one.",
+        ],
+    );
+    let id = c.create_chat(None).unwrap()["id"].as_i64().unwrap();
+    fake.calls.lock().unwrap().extend([
+        ("Let me look.", vec![search_for("garden fence")]),
+        (
+            "",
+            vec![("recall_conversation", json!({ "id": garden }).to_string())],
+        ),
+    ]);
+    let mut events = vec![];
+    let mut shown = String::new();
+    let (event, done) = c
+        .reply(id, "Which garden fence did I pick?", |e, d| match e {
+            "looking" => events.push(d["tool"].as_str().unwrap().to_string()),
+            "token" => shown.push_str(d["text"].as_str().unwrap()),
+            _ => {}
+        })
+        .unwrap();
+    assert_eq!((event.as_str(), &done["stopped"]), ("done", &json!(false)));
+    assert_eq!(events, ["recall_search", "recall_conversation"]);
+    assert_eq!(shown, "Let me look.\n\nCherry tomatoes grow well in pots. ");
+
+    let requests = fake.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 3);
+    let last = requests[2]["messages"].as_array().unwrap();
+    let roles: Vec<&str> = last.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(
+        roles,
+        ["system", "user", "assistant", "tool", "assistant", "tool"]
+    );
+    assert_eq!(last[2]["content"], "Let me look.");
+    assert_eq!(last[2]["tool_calls"][0]["id"], last[3]["tool_call_id"]);
+    let found = last[3]["content"].as_str().unwrap();
+    assert!(found.contains("Garden"), "{found}");
+    assert!(!found.contains("did I pick"), "the question found itself");
+    assert!(last[5]["content"].as_str().unwrap().contains("willow"));
+
+    // Saved: what was called and which chats came up, never what they said.
+    let saved = c.chat(id).unwrap();
+    let messages = saved["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1]["content"], shown);
+    assert_eq!(
+        messages[1]["metadata"],
+        json!({ "tools_used": ["recall_search", "recall_conversation"],
+                "frazy": { "opened": [{ "id": garden, "source_id": "earlier Garden" }] } })
+    );
+    assert!(!saved.to_string().contains("willow"));
+}
+
+#[test]
+fn lookups_end_and_bad_ones_are_explained() {
+    let (engine, fake) = fake_engine(6, Duration::ZERO);
+    let t = start(engine);
+    let id = t.client.create_chat(None).unwrap()["id"].as_i64().unwrap();
+    fake.calls.lock().unwrap().extend([
+        ("", vec![("delete_everything", "{}".into())]),
+        ("", vec![("recall_search", "{\"query\": ".into())]),
+        ("", vec![search_for("one"), search_for("two")]),
+        ("", vec![search_for("three")]),
+    ]);
+    let (event, _) = t.client.reply(id, "What did I say?", |_, _| {}).unwrap();
+    assert_eq!(event, "done");
+    let requests = fake.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[2]["tools"].is_array() && requests[3]["tools"].is_null());
+    let last = &requests[3]["messages"];
+    let text = |i: usize| last[i]["content"].as_str().unwrap();
+    assert!(text(3).contains("no such tool"));
+    assert!(text(5).contains("valid JSON"));
+    // The engine refuses a chat with broken JSON in it.
+    assert_eq!(last[4]["tool_calls"][0]["function"]["arguments"], "{}");
+    assert!(text(8).contains("Not looked up"));
+    let reply = t.client.chat(id).unwrap()["messages"][1].clone();
+    assert_eq!(
+        reply["metadata"],
+        json!({ "tools_used": ["recall_search"] })
+    );
+}
+
+#[test]
+fn stop_works_while_looking_and_after() {
+    let (engine, fake) = fake_engine(500, Duration::from_millis(10));
+    let t = start(engine);
+    let c = &t.client;
+    let id = c.create_chat(None).unwrap()["id"].as_i64().unwrap();
+    let look = || {
+        let round = ("", vec![search_for("garden")]);
+        fake.calls.lock().unwrap().push_back(round);
+    };
+    look();
+    let (event, done) = c
+        .reply(id, "Which fence?", |e, _| {
+            if e == "looking" {
+                c.stop().unwrap();
+            }
+        })
+        .unwrap();
+    assert_eq!((event.as_str(), &done["stopped"]), ("done", &json!(true)));
+    let kept = c.chat(id).unwrap()["messages"].as_array().unwrap().len();
+    assert!(kept <= 2);
+    assert_eq!(c.stop().unwrap()["stopped"], false, "the slot is free");
+
+    look();
+    let mut n = 0;
+    let (_, done) = c
+        .reply(id, "And which gate?", |e, _| {
+            n += (e == "token") as usize;
+            if n == 5 {
+                c.stop().unwrap();
+            }
+        })
+        .unwrap();
+    assert_eq!(done["stopped"], true);
+    assert!(n < 100, "{n} tokens after Stop");
+    let messages = c.chat(id).unwrap()["messages"].clone();
+    let last = messages.as_array().unwrap().last().unwrap().clone();
+    assert_eq!(
+        last["metadata"],
+        json!({ "tools_used": ["recall_search"], "frazy": { "stopped": true } })
+    );
+}
+
+#[test]
+fn a_chat_longer_than_the_context_goes_on() {
+    let (engine, fake) = fake_engine(6, Duration::ZERO);
+    let t = start(engine);
+    let long: Vec<String> = (0..10).map(|i| format!("{i}{}", "x".repeat(999))).collect();
+    let long: Vec<&str> = long.iter().map(String::as_str).collect();
+    let id = earlier_chat(&t, "Long", &long);
+    let sent = || fake.requests.lock().unwrap().last().unwrap()["messages"].clone();
+
+    let (event, _) = t.client.reply(id, "Go on.", |_, _| {}).unwrap();
+    assert_eq!(event, "done");
+    let first = sent();
+    let kept = first.as_array().unwrap().len();
+    assert!((4..11).contains(&kept), "{kept} messages");
+    assert_eq!(first[0]["role"], "system");
+    assert_eq!(first[1]["role"], "user");
+    assert_eq!(first[kept - 1]["content"], "Go on.");
+    // The next one begins with the same message, so the engine reads only what's new.
+    t.client.reply(id, "And on.", |_, _| {}).unwrap();
+    assert_eq!(sent()[1], first[1]);
+    assert_eq!(sent().as_array().unwrap().len(), kept + 2);
+    let saved = t.client.chat(id).unwrap();
+    assert_eq!(saved["messages"].as_array().unwrap().len(), 14);
+
+    // A message that can't fit says so, and the chat goes on after it.
+    let (event, data) = t.client.reply(id, &"y".repeat(9000), |_, _| {}).unwrap();
+    assert_eq!(event, "error");
+    assert!(data["message"].as_str().unwrap().contains("too long"));
+    let (event, _) = t.client.reply(id, "Shorter, then.", |_, _| {}).unwrap();
+    assert_eq!(event, "done");
 }

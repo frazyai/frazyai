@@ -17,7 +17,7 @@ history (Phases 0–6, the port to Rust, sync-ready storage) stays in
 | Name | **Frazy** (Frazy AI), chosen 2026-12-17. Domain: **frazy.ai** (bought 2026-12-18) |
 | Repository | **This repository, `frazyai/frazyai`, public from the first commit** (decided 2026-12-18). ChatRecall stays in its own repository as the open memory engine |
 | What lives where | **Here:** the screens, the bundled llama.cpp engine and model manager, the hub service (ChatRecall's Phase 6 Steps D and F), pairing and sync between devices, and the phone apps. **In ChatRecall:** the Rust memory core, the memory tool definitions, sync-ready storage (device IDs, change log, deletion records), the data folder and `move`, the CLI, the MCP server and the importers |
-| Core dependency | **ChatRecall's core (`chatrecall-core`) as a tagged git dependency**, started at `v0.1.0-alpha.1` (the Rust port plus schema v7); **now `v0.1.0-alpha.2`** with its optional `serde` feature on (2026-12-18). Changes to the core are made in ChatRecall and picked up here by moving the tag |
+| Core dependency | **ChatRecall's core (`chatrecall-core`) as a tagged git dependency**, started at `v0.1.0-alpha.1` (the Rust port plus schema v7); **now `v0.1.0-alpha.5`** (2026-12-30), with its optional `serde` feature on. Changes to the core are made in ChatRecall and picked up here by moving the tag |
 | Model engine | **llama.cpp, built into the app; no other engine** (decided 2026-12-16). The app ships llama.cpp's `llama-server`, starts and stops it itself, and talks to it only through its OpenAI-style chat API. **Later: bring your own model** (any GGUF from disk or Hugging Face) |
 | Screens | **Tauri 2** (decided 2026-12-18, after F0b): web-tech screens around the Rust core, one set for Mac, iPhone, Android and the hub's Remote mode in a browser. The Rust core is called through Tauri commands. SwiftUI was close (better feel, less memory and idle CPU) but Apple only |
 | Screens code | **Svelte with TypeScript, built with Vite** (decided 2026-12-18), inside Tauri 2. The app outgrows F0's plain JS, and Svelte is light |
@@ -493,6 +493,16 @@ switching to Remote offers to erase the device's copy, and switching to Own copy
     tools (save, export) ask for approval in the app; under a reply, an "it remembered this" line from `run_detailed`; the
     app's instructions tell small models to look things up. First check: which candidate models make reliable tool calls
     through llama-server. **Done when:** a new chat recalls an earlier one and shows where the answer came from
+    - **Models tested** (2026-12-29, 30 questions about made-up chats, three times each): Qwen3.5 4B is the default and
+      Qwen3.5 9B the larger choice. Granite 4.2 3B and Gemma 4 E4B often didn't look things up, or didn't finish
+    - **The hub** (2026-12-30): in a saved chat the model can search the earlier chats and open one, at most three lookups
+      for a reply. Only the tools' names and the chats' IDs are saved, never what was found. Private chats look nothing up.
+      The context is now 8,192 tokens, and a chat that outgrows it goes on without its oldest messages (the saved chat
+      stays whole)
+    - **Checked** with Qwen3.5 4B through the hub, each question once: 19 of 19 lookups right, 5 of 5 questions about
+      things never said answered with "not found", no needless lookup in 6 others; half of the replies took under 3 s
+      (M2 Pro)
+    - **Still to come:** showing lookups and the chats used in the app; saving and exporting, each approved by the user
   - **3d — Model manager:** a short list of tested models (chosen by recall tests on a few candidates), downloads from
     Hugging Face only when the user asks, checked against their checksums; F0a's fit check decides the context before
     loading (a model that doesn't fit still "loads" and crawls); deleting a model
