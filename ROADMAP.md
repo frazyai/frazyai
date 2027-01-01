@@ -505,6 +505,11 @@ switching to Remote offers to erase the device's copy, and switching to Own copy
     - **The screen** (2027-01-01): "Looking through your chats…" while the model looks; under the reply, links to the
       chats it read, with a way back, and the others its search showed. Deleting a chat first says which replies used it:
       what they say about it stays
+    - **Changed decisions** (2027-01-01): asked about something decided twice, the model often gave the older choice. Now
+      it hears which of the best matches is the newest, and after opening a chat, which others there are; four lookups
+      instead of three. On made-up chats with Qwen3.5 4B: 15 of 16 right on questions not used for tuning (3 of 16
+      before), 48 of 48 on the others (39 before). The price: when the newer chat is about something else, the model
+      sometimes stops there (3 of 24 such questions, none before)
     - **Still to come:** saving and exporting, each approved by the user
   - **3d — Model manager:** a short list of tested models (chosen by recall tests on a few candidates), downloads from
     Hugging Face only when the user asks, checked against their checksums; F0a's fit check decides the context before

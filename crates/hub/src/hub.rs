@@ -54,7 +54,7 @@ use crate::draft::{self, Draft};
 use crate::folder::DataFolder;
 use crate::http::{self, Request};
 use crate::private::{self, PrivateChats};
-use crate::recall::{self, Used};
+use crate::recall::{self, Matches, Used};
 use crate::room::Prompt;
 use crate::settings::{ChangeError, Settings};
 use crate::{log, starts};
@@ -1222,25 +1222,28 @@ impl Hub {
             Some((c, start)) if c == chat => *start,
             _ => 0,
         };
-        let (mut used, mut lookups) = (Used::default(), 0);
+        let (mut used, mut matches) = (Used::default(), Matches::default());
+        let (mut lookups, mut rounds) = (0, 0);
         let (mut reply, mut finished, mut tps, mut failed) = (String::new(), false, 0.0, None);
         let runtime = self.config.folder.runtime();
         let mut draft: Option<Draft> = None;
         // Each round ends with lookups, whose results the next one gets, or with the answer.
         loop {
-            let offered = if lookups < recall::MAX_LOOKUPS {
-                &tools
-            } else {
-                &Value::Null
-            };
+            if rounds == recall::MAX_ROUNDS {
+                failed = Some(
+                    "the model kept looking things up and didn't answer: ask again, perhaps in other words".into(),
+                );
+                break;
+            }
+            rounds += 1;
             let begun = self
-                .fitted(&client, &mut prompt, offered, &mut start)
+                .fitted(&client, &mut prompt, &tools, &mut start)
                 .and_then(|messages| {
                     if lookups == 0 && start > 0 {
                         *lock(&self.cut) = Some((chat.clone(), start));
                     }
                     client
-                        .chat_with_tools(&messages, offered, self.config.max_tokens, false)
+                        .chat_with_tools(&messages, &tools, self.config.max_tokens, false)
                         .map_err(|e| format!("the engine refused the chat: {e}"))
                 });
             let mut stream = match begun {
@@ -1309,9 +1312,9 @@ impl Hub {
                 }
             }
             let calls = stream.tool_calls();
-            let Some(id) = looks_up_for.filter(|_| {
-                failed.is_none() && finished && !calls.is_empty() && !offered.is_null()
-            }) else {
+            let Some(id) =
+                looks_up_for.filter(|_| failed.is_none() && finished && !calls.is_empty())
+            else {
                 break;
             };
             finished = false; // until the answer is
@@ -1321,7 +1324,14 @@ impl Hub {
             for (n, call) in calls.iter().enumerate() {
                 client_gone |= send(out, "looking", json!({ "tool": call.name })).is_err();
                 let text = if lookups < recall::MAX_LOOKUPS {
-                    recall::look_up(&lock(&self.archive), call, id, now_ms(), &mut used)
+                    recall::look_up(
+                        &lock(&self.archive),
+                        call,
+                        id,
+                        now_ms(),
+                        &mut used,
+                        &mut matches,
+                    )
                 } else {
                     recall::ENOUGH.into()
                 };

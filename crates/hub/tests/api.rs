@@ -729,6 +729,10 @@ fn closing_a_private_chat_ends_its_reply_and_no_other() {
 
 /// Write a chat into the hub's archive, as if it had been had earlier. Returns its ID.
 fn earlier_chat(t: &TestHub, title: &str, messages: &[&str]) -> i64 {
+    earlier_chat_at(t, title, messages, 1)
+}
+
+fn earlier_chat_at(t: &TestHub, title: &str, messages: &[&str], at: i64) -> i64 {
     use chatrecall_core::models::{ConversationIn, MessageIn};
     let a = chatrecall_core::Archive::open(&t.hub.folder().archive().to_string_lossy()).unwrap();
     let conv = ConversationIn {
@@ -737,8 +741,8 @@ fn earlier_chat(t: &TestHub, title: &str, messages: &[&str]) -> i64 {
         title: Some(title.into()),
         model: None,
         system_prompt: None,
-        created_at: Some(1),
-        updated_at: Some(1),
+        created_at: Some(at),
+        updated_at: Some(at),
         metadata: chatrecall_core::json::Json::empty_object(),
     };
     let messages: Vec<MessageIn> = messages
@@ -883,20 +887,76 @@ fn lookups_end_and_bad_ones_are_explained() {
     let (event, _) = t.client.reply(id, "What did I say?", |_, _| {}).unwrap();
     assert_eq!(event, "done");
     let requests = fake.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 4);
-    assert!(requests[2]["tools"].is_array() && requests[3]["tools"].is_null());
-    let last = &requests[3]["messages"];
+    assert_eq!(requests.len(), 5);
+    assert!(requests.iter().all(|r| r["tools"].is_array()));
+    let last = &requests[4]["messages"];
     let text = |i: usize| last[i]["content"].as_str().unwrap();
     assert!(text(3).contains("no such tool"));
     assert!(text(5).contains("valid JSON"));
     // The engine refuses a chat with broken JSON in it.
     assert_eq!(last[4]["tool_calls"][0]["function"]["arguments"], "{}");
-    assert!(text(8).contains("Not looked up"));
+    assert!(!text(8).contains("Not looked up"));
+    assert!(text(10).contains("Not looked up"));
     let reply = t.client.chat(id).unwrap()["messages"][1].clone();
     assert_eq!(
         reply["metadata"],
         json!({ "tools_used": ["recall_search"] })
     );
+}
+
+#[test]
+fn a_model_that_only_looks_things_up_is_an_error() {
+    let (engine, fake) = fake_engine(6, Duration::ZERO);
+    let t = start(engine);
+    let id = t.client.create_chat(None).unwrap()["id"].as_i64().unwrap();
+    let rounds = (0..9).map(|_| ("", vec![search_for("fence")]));
+    fake.calls.lock().unwrap().extend(rounds);
+    let (event, d) = t.client.reply(id, "Which fence?", |_, _| {}).unwrap();
+    assert_eq!(event, "error");
+    assert!(d["message"].as_str().unwrap().contains("ask again"));
+    assert_eq!(fake.requests.lock().unwrap().len(), 6);
+}
+
+#[test]
+fn the_model_hears_of_the_newest_match_and_of_the_others() {
+    let (engine, fake) = fake_engine(6, Duration::ZERO);
+    let t = start(engine);
+    let c = &t.client;
+    let first = earlier_chat(&t, "First", &["A willow fence for the garden."]);
+    let later = earlier_chat_at(
+        &t,
+        "Later",
+        &["The garden fence: oak instead."],
+        90_000_000_000,
+    );
+    let ask = |question: &str| {
+        let open = |id: i64| ("recall_conversation", json!({ "id": id }).to_string());
+        fake.calls.lock().unwrap().extend([
+            ("", vec![search_for("garden fence")]),
+            ("", vec![open(later)]),
+            ("", vec![open(first)]),
+        ]);
+        let id = c.create_chat(None).unwrap()["id"].as_i64().unwrap();
+        c.reply(id, question, |_, _| {}).unwrap();
+        let last = fake.requests.lock().unwrap().last().unwrap()["messages"].clone();
+        [3, 5, 7].map(|i| last[i]["content"].as_str().unwrap().to_string())
+    };
+    let hints = |[found, read, all]: [String; 3]| {
+        let newest =
+            format!("The newest of the best matches is chat {later} (\"Later\", 1972-11-0");
+        assert!(found.contains(&newest), "{found}");
+        assert!(
+            read.contains(&format!(
+                "read the next one before you answer: chat {first} (\"First\""
+            )),
+            "{read}"
+        );
+        assert!(!read.contains("garden fence?"), "{read}");
+        assert!(!all.contains("read the next one"), "{all}");
+    };
+    hints(ask("Which garden fence?"));
+    // That question is the newest match now, but its chat only repeats the others.
+    hints(ask("Which garden fence again?"));
 }
 
 #[test]
