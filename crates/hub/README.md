@@ -48,7 +48,8 @@ browser window: `llama-server` can keep the last chats it read in its own memory
 move any program's memory to its swap file.
 
 **Looking things up** (`src/recall.rs`): in a saved chat the model gets two of ChatRecall's tools, search and opening one
-chat, and the hub runs them, at most three for a reply. The chat being written in is left out, and so are replies that
+chat, and the hub runs them, at most four for a reply. After a search it tells the model which of the best matches is the
+newest, because people change their minds, and after opening a chat, which others there are. The chat being written in is left out, and so are replies that
 looked something up themselves (they only repeat other chats). A reply's metadata keeps the tools' names (`tools_used`)
 and the chats that came up (`frazy.opened`, `frazy.found`), never what they said. The app hears a `looking` event for
 each lookup. `GET /v1/chats/{id}/used` says which chats have replies that used a chat: deleting it leaves those replies
