@@ -502,7 +502,10 @@ switching to Remote offers to erase the device's copy, and switching to Own copy
     - **Checked** with Qwen3.5 4B through the hub, each question once: 19 of 19 lookups right, 5 of 5 questions about
       things never said answered with "not found", no needless lookup in 6 others; half of the replies took under 3 s
       (M2 Pro)
-    - **Still to come:** showing lookups and the chats used in the app; saving and exporting, each approved by the user
+    - **The screen** (2027-01-01): "Looking through your chats…" while the model looks; under the reply, links to the
+      chats it read, with a way back, and the others its search showed. Deleting a chat first says which replies used it:
+      what they say about it stays
+    - **Still to come:** saving and exporting, each approved by the user
   - **3d — Model manager:** a short list of tested models (chosen by recall tests on a few candidates), downloads from
     Hugging Face only when the user asks, checked against their checksums; F0a's fit check decides the context before
     loading (a model that doesn't fit still "loads" and crawls); deleting a model

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // What the window knows and does, apart from how it looks. The hub has the chats; this keeps what is shown of them.
 import type * as Hub from "./hub";
-import type { Chat, ChatId, Connection, Message } from "./hub";
+import type { Chat, ChatId, ChatRef, Connection, Message } from "./hub";
 
 export type Model =
   | { state: "starting" }
@@ -16,7 +16,19 @@ type Writing = {
   /** Set once the hub has saved the question. */
   askedId: number | null;
   text: string;
+  /** In the user's other chats, for something to answer with. */
+  looking: boolean;
   stopping: boolean;
+};
+
+/** What a reply looked up, of the chats that are still there. */
+export type LookedUp = {
+  /** Chats the model read. */
+  read: Chat[];
+  /** Others that its search showed it. */
+  found: Chat[];
+  /** How many of those it read were deleted since. */
+  gone: number;
 };
 
 /** Problems come without a capital letter, some of them starting with a file's path. */
@@ -31,6 +43,21 @@ export const isOurs = (chat: Chat) => !chat.source || chat.source === "frazy";
 
 export function appName(source: string): string {
   return { jan: "Jan", lmstudio: "LM Studio" }[source] ?? source;
+}
+
+const inWords = (list: string[]) =>
+  list.length < 2 ? list.join("") : `${list.slice(0, -1).join(", ")} and ${list.at(-1)}`;
+
+/** Said before a chat is deleted that replies in other chats used; `null` if none did. */
+export function usedNote(used: { title: string | null; replies: number }[]): string | null {
+  if (!used.length) return null;
+  const names = used.slice(0, 3).map((c) => `“${c.title || "New chat"}”`);
+  const rest = used.length - names.length;
+  if (rest) names.push(rest === 1 ? "1 more chat" : `${rest} more chats`);
+  const one = used.length === 1 && used[0]!.replies === 1;
+  return one
+    ? `Frazy looked in it for a reply in ${inWords(names)}. What that reply says about it stays.`
+    : `Frazy looked in it for replies in ${inWords(names)}. What those replies say about it stays.`;
 }
 
 /** The list under its headings, by the day of the last message. */
@@ -60,6 +87,8 @@ export class Chats {
   problem = $state<string | null>(null);
   /** What is typed but not sent, for each chat. */
   #drafts = $state<Record<string, string>>({});
+  /** The chats left by following a link under a reply, the last one last. */
+  #trail = $state.raw<ChatId[]>([]);
 
   #hub: typeof Hub;
   /** Each connection has its own number: an answer that belongs to an earlier one is ignored. */
@@ -74,6 +103,22 @@ export class Chats {
 
   get open(): Chat | null {
     return [...this.private, ...this.saved].find((c) => c.id === this.openId) ?? null;
+  }
+
+  /** Where `back` leads. */
+  get cameFrom(): Chat | null {
+    return this.saved.find((c) => c.id === this.#trail.at(-1)) ?? null;
+  }
+
+  /** What a message of the open chat looked up; `null` if nothing. */
+  lookedUp(message: Message): LookedUp | null {
+    const { tools_used, frazy } = message.metadata ?? {};
+    // Imported chats can name the same tools, but not the chats.
+    if (!tools_used?.length || !this.open || !isOurs(this.open)) return null;
+    const there = (refs: ChatRef[] = []) =>
+      refs.flatMap((r) => this.saved.find((c) => c.id === r.id && c.source_id === r.source_id) ?? []);
+    const read = there(frazy?.opened);
+    return { read, found: there(frazy?.found), gone: (frazy?.opened?.length ?? 0) - read.length };
   }
 
   get draft(): string {
@@ -148,6 +193,7 @@ export class Chats {
 
   startNew(): void {
     this.#opened++;
+    this.#trail = [];
     this.openId = null;
     this.messages = [];
     this.problem = null;
@@ -169,6 +215,7 @@ export class Chats {
     const mine = ++this.#opened;
     this.problem = null;
     if (id !== this.openId) {
+      this.#trail = [];
       this.openId = id;
       this.messages = [];
     }
@@ -177,6 +224,33 @@ export class Chats {
       if (mine === this.#opened) this.messages = messages;
     } catch (e) {
       if (mine === this.#opened) this.problem = sentence(e);
+    }
+  }
+
+  /** Open a chat that a reply used, with a way back. */
+  follow(id: ChatId): Promise<void> {
+    const trail = this.openId === null ? [] : [...this.#trail, this.openId];
+    const shown = this.show(id);
+    this.#trail = trail;
+    return shown;
+  }
+
+  back(): Promise<void> {
+    const from = this.cameFrom;
+    if (!from) return Promise.resolve();
+    const trail = this.#trail.slice(0, -1);
+    const shown = this.show(from.id);
+    this.#trail = trail;
+    return shown;
+  }
+
+  /** What to say before deleting this chat, if replies elsewhere used it. */
+  async beforeRemoving(id: ChatId): Promise<string | null> {
+    if (typeof id !== "number") return null;
+    try {
+      return usedNote(await this.#hub.usedIn(id));
+    } catch {
+      return "Frazy couldn’t check whether its replies in other chats used this one. What they say about it stays.";
     }
   }
 
@@ -206,7 +280,7 @@ export class Chats {
       if (opened === this.#opened) this.openId = id;
     }
     this.#drafts[String(id)] = "";
-    this.writing = { id, asked: text, askedId: null, text: "", stopping: false };
+    this.writing = { id, asked: text, askedId: null, text: "", looking: false, stopping: false };
     const writing = this.writing;
     let problem: string | null = null;
     try {
@@ -218,6 +292,10 @@ export class Chats {
             break;
           case "token":
             writing.text += e.data.text;
+            writing.looking = false;
+            break;
+          case "looking":
+            writing.looking = true;
             break;
           case "error":
             problem = sentence(e.data.message);
@@ -278,6 +356,7 @@ export class Chats {
     delete this.#drafts[String(id)];
     this.saved = this.saved.filter((c) => c.id !== id);
     this.private = this.private.filter((c) => c.id !== id);
+    this.#trail = this.#trail.filter((c) => c !== id);
     if (this.openId === id) this.startNew();
   }
 }

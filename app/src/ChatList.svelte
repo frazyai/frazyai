@@ -11,6 +11,7 @@
   let renaming = $state<ChatId | null>(null);
   let name = $state("");
   let deleting = $state<Chat | null>(null);
+  let usedNote = $state<string | null>(null);
   let dialog = $state<HTMLDialogElement>();
   let nav = $state<HTMLElement>();
   // The headings depend on the day, and the window can stay open past midnight.
@@ -62,9 +63,12 @@
     }
   }
 
-  function ask(chat: Chat) {
-    deleting = chat;
+  async function ask(chat: Chat) {
     closeMenu();
+    const note = await chats.beforeRemoving(chat.id);
+    if (dialog?.open) return;
+    deleting = chat;
+    usedNote = note;
     dialog?.showModal();
   }
 
@@ -199,9 +203,11 @@
 {/snippet}
 {#if menu}{@render actions(menu.chat)}{/if}
 
-<dialog bind:this={dialog} aria-labelledby="delete-title" onclose={() => (deleting = null)}>
+<!-- The event can come late, when the dialog is open again for another chat. -->
+<dialog bind:this={dialog} aria-labelledby="delete-title" onclose={() => !dialog?.open && (deleting = null)}>
   <h2 id="delete-title">Delete “{deleting ? titleOf(deleting) : ""}”?</h2>
   <p>It will be erased from this computer for good. This can’t be undone.</p>
+  {#if usedNote}<p>{usedNote}</p>{/if}
   <div>
     <button class="button" onclick={() => dialog?.close()}>Cancel</button>
     <button class="button main" onclick={remove}>Delete</button>

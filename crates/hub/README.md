@@ -51,7 +51,8 @@ move any program's memory to its swap file.
 chat, and the hub runs them, at most three for a reply. The chat being written in is left out, and so are replies that
 looked something up themselves (they only repeat other chats). A reply's metadata keeps the tools' names (`tools_used`)
 and the chats that came up (`frazy.opened`, `frazy.found`), never what they said. The app hears a `looking` event for
-each lookup. A private chat looks nothing up.
+each lookup. `GET /v1/chats/{id}/used` says which chats have replies that used a chat: deleting it leaves those replies
+as they are, and the app says so first. A private chat looks nothing up.
 
 **Long chats** (`src/room.rs`): the context is 8,192 tokens (`--ctx`), with 1,024 kept for the reply (`--max-tokens`). When
 a chat has outgrown it, the model no longer gets the oldest messages; the saved chat stays whole. The cut then stays where

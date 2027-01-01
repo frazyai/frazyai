@@ -18,6 +18,7 @@ fn main() {
             connection::start_engine,
             chats::chats,
             chats::chat,
+            chats::used_in,
             chats::create_chat,
             chats::rename_chat,
             chats::delete_chat,

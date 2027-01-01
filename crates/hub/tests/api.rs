@@ -828,6 +828,48 @@ fn a_reply_looks_things_up_in_earlier_chats() {
 }
 
 #[test]
+fn a_chat_knows_which_replies_used_it() {
+    let (engine, fake) = fake_engine(2, Duration::ZERO);
+    let t = start(engine);
+    let c = &t.client;
+    let garden = earlier_chat(&t, "Garden", &["Which fence for the garden?", "Wood?"]);
+    let shed = earlier_chat(
+        &t,
+        "Shed",
+        &["A fence or a shed for the garden?", "A shed."],
+    );
+    let ask = |id: i64, rounds: Vec<(&'static str, String)>| {
+        let rounds = rounds.into_iter().map(|call| ("", vec![call]));
+        fake.calls.lock().unwrap().extend(rounds);
+        c.reply(id, "So, what about it?", |_, _| {}).unwrap();
+    };
+    let new = || c.create_chat(None).unwrap()["id"].as_i64().unwrap();
+    let open = |id: i64| ("recall_conversation", json!({ "id": id }).to_string());
+    let used = |id: i64| c.used(id).unwrap()["chats"].clone();
+    assert_eq!(used(garden), json!([]));
+
+    // One that opened Garden twice and saw Shed too, and one that only saw both.
+    let opened = new();
+    for _ in 0..2 {
+        ask(opened, vec![search_for("garden fence"), open(garden)]);
+    }
+    let saw = new();
+    ask(saw, vec![search_for("garden fence")]);
+    c.rename(opened, "Opened").unwrap();
+    c.rename(saw, "Saw").unwrap();
+
+    let row = |id, title, replies| json!({ "id": id, "title": title, "replies": replies });
+    assert_eq!(used(shed), json!([row(saw, "Saw", 1)]));
+    let mut both = used(garden).as_array().unwrap().clone();
+    both.sort_by_key(|r| r["id"].as_i64());
+    assert_eq!(both, [row(opened, "Opened", 2), row(saw, "Saw", 1)]);
+
+    c.delete(saw).unwrap();
+    assert_eq!(used(shed), json!([]));
+    assert!(c.used(saw).is_err(), "no such chat");
+}
+
+#[test]
 fn lookups_end_and_bad_ones_are_explained() {
     let (engine, fake) = fake_engine(6, Duration::ZERO);
     let t = start(engine);
