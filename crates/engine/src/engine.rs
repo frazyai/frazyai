@@ -53,16 +53,31 @@ pub struct Delta {
     pub timings: Option<Value>,
 }
 
+/// A tool the model wants called, put together from its streamed pieces.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// JSON, as the model wrote it: it may be broken.
+    pub arguments: String,
+}
+
 pub struct ChatStream {
     resp: Response,
     canceller: Canceller,
     done: bool,
+    tool_calls: Vec<ToolCall>,
 }
 
 impl ChatStream {
     /// A handle that stops this reply from any thread; the server cancels the task at once.
     pub fn canceller(&self) -> Canceller {
         self.canceller.clone()
+    }
+
+    /// The tools the model called. Complete once the reply has ended with a `finish_reason`.
+    pub fn tool_calls(&self) -> &[ToolCall] {
+        &self.tool_calls
     }
 
     /// The next streamed piece, `None` when the reply ended (finished or cancelled).
@@ -88,6 +103,9 @@ impl ChatStream {
                     return Some(Err(io::Error::other(err.to_string())));
                 }
                 let c = &v["choices"][0];
+                for piece in c["delta"]["tool_calls"].as_array().into_iter().flatten() {
+                    add_piece(&mut self.tool_calls, piece);
+                }
                 Some(Ok(Delta {
                     content: c["delta"]["content"].as_str().unwrap_or("").to_string(),
                     reasoning: c["delta"]["reasoning_content"]
@@ -106,6 +124,23 @@ impl ChatStream {
             Err(e) => Some(Err(e)),
         }
     }
+}
+
+/// The first piece of a call has its ID and name; its arguments come in many.
+fn add_piece(calls: &mut Vec<ToolCall>, piece: &Value) {
+    let index = piece["index"].as_u64().unwrap_or(0) as usize;
+    // Calls come in order, so one that skips ahead can only be broken.
+    if index > calls.len() {
+        return;
+    }
+    if index == calls.len() {
+        calls.push(ToolCall::default());
+    }
+    let call = &mut calls[index];
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    call.id += &text(&piece["id"]);
+    call.name += &text(&piece["function"]["name"]);
+    call.arguments += &text(&piece["function"]["arguments"]);
 }
 
 fn is_closed(e: &io::Error) -> bool {
@@ -333,13 +368,21 @@ impl Client {
 
     /// Start a streamed chat reply. `messages` is an OpenAI-style array.
     pub fn chat(&self, messages: Value, max_tokens: u32, think: bool) -> io::Result<ChatStream> {
-        let body = json!({
-            "messages": messages,
-            "stream": true,
-            "max_tokens": max_tokens,
-            "chat_template_kwargs": {"enable_thinking": think},
-        })
-        .to_string();
+        self.chat_with_tools(&messages, &Value::Null, max_tokens, think)
+    }
+
+    /// Like [`Client::chat`], with tools the model may call (an OpenAI-style array, or null for none).
+    pub fn chat_with_tools(
+        &self,
+        messages: &Value,
+        tools: &Value,
+        max_tokens: u32,
+        think: bool,
+    ) -> io::Result<ChatStream> {
+        let mut body = chat_body(messages, tools, think);
+        body["stream"] = json!(true);
+        body["max_tokens"] = json!(max_tokens);
+        let body = body.to_string();
         let (resp, canceller) = http::request(
             self.port,
             "POST",
@@ -359,7 +402,27 @@ impl Client {
             resp,
             canceller,
             done: false,
+            tool_calls: vec![],
         })
+    }
+
+    /// How many tokens a chat takes up in the context before the reply, exactly.
+    pub fn count_tokens(&self, messages: &Value, tools: &Value, think: bool) -> io::Result<usize> {
+        let (resp, _) = http::request(
+            self.port,
+            "POST",
+            "/v1/chat/completions/input_tokens",
+            Some(&self.api_key),
+            Some(&chat_body(messages, tools, think).to_string()),
+            Some(Duration::from_secs(30)),
+        )?;
+        let (status, text) = (resp.status, resp.text()?);
+        serde_json::from_str::<Value>(&text)
+            .ok()
+            .filter(|_| status == 200)
+            .and_then(|v| v["input_tokens"].as_u64())
+            .map(|n| n as usize)
+            .ok_or_else(|| io::Error::other(format!("counting tokens returned {status}")))
     }
 
     /// True while the server's slot is still working on a task (used to check that cancel really stops it).
@@ -371,6 +434,17 @@ impl Client {
             .map(|a| a.iter().any(|s| s["is_processing"].as_bool() == Some(true)))
             .unwrap_or(false))
     }
+}
+
+fn chat_body(messages: &Value, tools: &Value, think: bool) -> Value {
+    let mut body = json!({
+        "messages": messages,
+        "chat_template_kwargs": {"enable_thinking": think},
+    });
+    if !tools.is_null() {
+        body["tools"] = tools.clone();
+    }
+    body
 }
 
 impl Drop for Engine {
@@ -430,4 +504,31 @@ pub fn log_tail(runtime_dir: &Path, lines: usize) -> String {
     let s = fs::read_to_string(runtime_dir.join(LOGFILE)).unwrap_or_default();
     let v: Vec<&str> = s.lines().collect();
     v[v.len().saturating_sub(lines)..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_calls_come_together_from_their_pieces() {
+        let mut calls = vec![];
+        for piece in [
+            json!({"index": 0, "id": "a", "function": {"name": "find", "arguments": "{"}}),
+            json!({"index": 0, "function": {"arguments": "\"q\":1}"}}),
+            json!({"index": 1, "id": "b", "function": {"name": "open", "arguments": "{}"}}),
+            json!({"index": 9, "id": "broken"}),
+        ] {
+            add_piece(&mut calls, &piece);
+        }
+        let call = |id: &str, name: &str, arguments: &str| ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: arguments.into(),
+        };
+        assert_eq!(
+            calls,
+            [call("a", "find", "{\"q\":1}"), call("b", "open", "{}")]
+        );
+    }
 }

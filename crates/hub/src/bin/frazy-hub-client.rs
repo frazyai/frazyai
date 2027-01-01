@@ -35,6 +35,8 @@ fn print_token(event: &str, data: &Value) {
     if event == "token" {
         print!("{}", data["text"].as_str().unwrap_or(""));
         let _ = std::io::stdout().flush();
+    } else if event == "looking" {
+        println!("[{}]", data["tool"].as_str().unwrap_or(""));
     }
 }
 

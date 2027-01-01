@@ -12,12 +12,12 @@
 //! | `GET /v1/chats/{id}` | the chat and its messages |
 //! | `PATCH /v1/chats/{id}` `{"title"}` | renames a chat of Frazy's own; answers with the chat. It keeps its place in the list |
 //! | `DELETE /v1/chats/{id}` | deletes it for good (the core's erase) |
-//! | `POST /v1/chats/{id}/reply` `{"content"}` | saves the message, then streams the model's reply as events: `start`, `token` (`{"text"}`), then `done` (`{"stopped", "message_id", "tokens_per_second"}`) or `error` |
+//! | `POST /v1/chats/{id}/reply` `{"content"}` | saves the message, then streams the model's reply as events: `start`, `token` (`{"text"}`), `looking` (`{"tool"}`: the model looks something up in the user's other chats, see [`crate::recall`]), then `done` (`{"stopped", "message_id", "tokens_per_second"}`) or `error` |
 //! | `GET /v1/private` | the open private chats ([`crate::private`]), like `GET /v1/chats` |
 //! | `POST /v1/private` | a new private chat; its ID is text |
 //! | `GET /v1/private/{id}` | the private chat and its messages |
 //! | `DELETE /v1/private/{id}` | closes it: it's forgotten, with the reply being written in it |
-//! | `POST /v1/private/{id}/reply` `{"content"}` | like a saved chat's, but nothing is saved |
+//! | `POST /v1/private/{id}/reply` `{"content"}` | like a saved chat's, but nothing is saved, and nothing looked up |
 //! | `POST /v1/reply/stop` | stops the reply being written (what was written so far is saved, marked stopped) |
 //! | `GET /v1/search?q=&limit=` | the user's own keyword search, best first |
 //! | `GET /v1/window` | held open by the app for as long as its window is: one `ready` event, then nothing |
@@ -53,6 +53,8 @@ use crate::draft::{self, Draft};
 use crate::folder::DataFolder;
 use crate::http::{self, Request};
 use crate::private::{self, PrivateChats};
+use crate::recall::{self, Used};
+use crate::room::Prompt;
 use crate::settings::{ChangeError, Settings};
 use crate::{log, starts};
 
@@ -82,7 +84,11 @@ pub enum EngineSource {
         ctx: u32,
     },
     /// Use a server that is already running (tests use a stand-in).
-    Attached { client: Client, model_name: String },
+    Attached {
+        client: Client,
+        model_name: String,
+        ctx: u32,
+    },
 }
 
 pub struct Config {
@@ -150,6 +156,8 @@ pub struct Hub {
     private: Mutex<PrivateChats>,
     engine: Mutex<Option<Engine>>,
     reply: Mutex<Option<Reply>>,
+    /// The last chat that outgrew the model's context, and the first of its messages that the model still gets.
+    cut: Mutex<Option<(ChatId, usize)>>,
     settings: Mutex<Settings>,
     /// Never locked while holding another lock except `archive` and `private`; `settings` may be locked while holding it.
     life: Mutex<Life>,
@@ -296,6 +304,7 @@ fn open(config: Config, lock_file: File) -> Result<Running, String> {
             private: Mutex::default(),
             engine: Mutex::new(None),
             reply: Mutex::new(None),
+            cut: Mutex::new(None),
             settings: Mutex::new(settings),
             life: Mutex::new(life),
             life_changed: Condvar::new(),
@@ -340,13 +349,6 @@ fn is_hub_stop(path: &str) -> bool {
 /// Requests about private chats aren't logged at all: the log would tell when there was one.
 fn is_private(path: &str) -> bool {
     path.split('/').nth(2) == Some("private")
-}
-
-fn stopped_mark() -> Json {
-    Json::Object(vec![(
-        "frazy".into(),
-        Json::Object(vec![("stopped".into(), Json::Bool(true))]),
-    )])
 }
 
 fn private_message(
@@ -881,6 +883,8 @@ impl Hub {
         archive::delete_conversation(&a, id, Some(now_ms())).map_err(internal)?;
         // Overwrite the freed pages too, so the deleted text is gone from the database files.
         archive::erase_leftovers(&a).map_err(internal)?;
+        // The archive can give its ID to a new chat.
+        lock(&self.cut).take_if(|(chat, _)| *chat == ChatId::Saved(id));
         Ok(json!({ "deleted": true }))
     }
 
@@ -944,9 +948,9 @@ impl Hub {
     /// A client for the engine, starting the bundled one if it isn't running yet.
     fn engine(&self) -> Result<(Client, String), String> {
         match &self.config.engine {
-            EngineSource::Attached { client, model_name } => {
-                Ok((client.clone(), model_name.clone()))
-            }
+            EngineSource::Attached {
+                client, model_name, ..
+            } => Ok((client.clone(), model_name.clone())),
             EngineSource::Bundled {
                 engine_dir,
                 model,
@@ -1049,6 +1053,13 @@ impl Hub {
         self.stream_reply(out, &chat, messages, user_message_id)
     }
 
+    /// How many tokens the model can be sent, with room left for its reply.
+    fn room(&self) -> usize {
+        let (EngineSource::Bundled { ctx, .. } | EngineSource::Attached { ctx, .. }) =
+            &self.config.engine;
+        (ctx - self.config.max_tokens.min(ctx / 2)) as usize
+    }
+
     /// Keep a reply that has ended, whole or stopped, where its chat is; returns the message's ID. A 404 if the chat
     /// is gone.
     fn keep_reply(
@@ -1056,15 +1067,12 @@ impl Hub {
         chat: &ChatId,
         text: String,
         model: String,
+        used: &Used,
         stopped: bool,
     ) -> Result<i64, Fail> {
         match chat {
             ChatId::Saved(id) => {
-                let metadata = if stopped {
-                    stopped_mark()
-                } else {
-                    Json::empty_object()
-                };
+                let metadata = recall::metadata(used, stopped);
                 let a = lock(&self.archive);
                 let conv = self.find(&a, *id)?;
                 self.append(&a, &conv, "assistant", &text, Some(model), metadata)
@@ -1095,7 +1103,7 @@ impl Hub {
                     "assistant",
                     &text,
                     Some(head.model),
-                    stopped_mark(),
+                    recall::metadata(&head.used, true),
                 )?;
                 log::write(&format!("saved the cut-off reply in chat {}", conv.id));
             }
@@ -1129,11 +1137,39 @@ impl Hub {
         Ok(ReplySlot(self))
     }
 
+    /// The messages to send, as many as there is room for.
+    fn fitted(
+        &self,
+        client: &Client,
+        prompt: &mut Prompt,
+        tools: &Value,
+        start: &mut usize,
+    ) -> Result<Value, String> {
+        let room = self.room();
+        let tools_bytes = if tools.is_null() {
+            0
+        } else {
+            tools.to_string().len()
+        };
+        prompt.fit(room, start, |messages| {
+            // A token is at least a byte, so a short chat needn't be counted. (The rest is what the model's own
+            // template adds.)
+            let most = messages.to_string().len() + tools_bytes + 1024;
+            if most <= room {
+                return Ok(most);
+            }
+            client
+                .count_tokens(messages, tools, false)
+                .map_err(|e| format!("the engine couldn't read the chat: {e}"))
+        })
+    }
+
+    /// `history` ends with the question.
     fn stream_reply(
         &self,
         out: &mut Stream,
         chat: &ChatId,
-        messages: Vec<Value>,
+        mut history: Vec<Value>,
         user_message_id: Option<i64>,
     ) -> Result<(), Fail> {
         let send =
@@ -1149,71 +1185,149 @@ impl Hub {
             json!({ "chat_id": shown_id, "user_message_id": user_message_id }),
         )
         .is_err();
-        let started = self.engine().and_then(|(client, name)| {
-            client
-                .chat(Value::Array(messages), self.config.max_tokens, false)
-                .map(|s| (s, name))
-                .map_err(|e| format!("the engine refused the chat: {e}"))
-        });
-        let (mut stream, model_name) = match started {
-            Ok(s) => s,
+        let (client, model_name) = match self.engine() {
+            Ok(e) => e,
             Err(e) => {
                 let _ = send(out, "error", json!({ "message": e }));
                 return Ok(());
             }
         };
-        {
-            let mut slot = lock(&self.reply);
-            if let Some(r) = slot.as_mut() {
-                r.canceller = Some(stream.canceller());
-                if r.stop_requested {
-                    stream.canceller().cancel();
-                }
-            }
-        }
+        // Only a saved chat's reply looks things up.
+        let looks_up_for = match chat {
+            ChatId::Saved(id) => Some(*id),
+            ChatId::Private(_) => None,
+        };
+        let tools = looks_up_for.map_or(Value::Null, |id| recall::offered(id, now_ms()));
+        let turn = history.pop().into_iter().collect();
+        let mut prompt = Prompt {
+            instructions: looks_up_for.map(|_| recall::INSTRUCTIONS),
+            history: &history,
+            turn,
+        };
+        let mut start = match &*lock(&self.cut) {
+            Some((c, start)) if c == chat => *start,
+            _ => 0,
+        };
+        let (mut used, mut lookups) = (Used::default(), 0);
         let (mut reply, mut finished, mut tps, mut failed) = (String::new(), false, 0.0, None);
         let runtime = self.config.folder.runtime();
         let mut draft: Option<Draft> = None;
-        while let Some(d) = stream.next_delta() {
-            match d {
-                Ok(d) => {
-                    if !d.content.is_empty() {
-                        reply.push_str(&d.content);
-                        // Without a draft (a full disk, say) the reply still works; it's only less safe.
-                        // A private chat has none: it must never be on disk.
-                        if let (None, ChatId::Saved(id)) = (&draft, chat) {
-                            let head = draft::Head {
-                                chat_id: *id,
-                                user_message_id: user_message_id.unwrap_or_default(),
-                                model: model_name.clone(),
-                            };
-                            draft = Draft::start(&runtime, &head).ok();
-                        }
-                        if let Some(f) = draft.as_mut() {
-                            let _ = f.add(&d.content);
-                        }
-                        if !client_gone && send(out, "token", json!({ "text": d.content })).is_err()
-                        {
-                            // The app went away mid-reply: stop writing, keep what was written.
-                            client_gone = true;
-                            stream.canceller().cancel();
-                        }
+        // Each round ends with lookups, whose results the next one gets, or with the answer.
+        loop {
+            let offered = if lookups < recall::MAX_LOOKUPS {
+                &tools
+            } else {
+                &Value::Null
+            };
+            let begun = self
+                .fitted(&client, &mut prompt, offered, &mut start)
+                .and_then(|messages| {
+                    if lookups == 0 && start > 0 {
+                        *lock(&self.cut) = Some((chat.clone(), start));
                     }
-                    if let Some(t) = d.timings {
-                        tps = t["predicted_per_second"].as_f64().unwrap_or(tps);
-                    }
-                    finished |= d.finish_reason.is_some();
-                }
+                    client
+                        .chat_with_tools(&messages, offered, self.config.max_tokens, false)
+                        .map_err(|e| format!("the engine refused the chat: {e}"))
+                });
+            let mut stream = match begun {
+                Ok(s) => s,
                 Err(e) => {
-                    failed = Some(e.to_string());
+                    failed = Some(e);
                     break;
                 }
+            };
+            {
+                let mut slot = lock(&self.reply);
+                if let Some(r) = slot.as_mut() {
+                    r.canceller = Some(stream.canceller());
+                    if r.stop_requested {
+                        stream.canceller().cancel();
+                    }
+                }
             }
+            finished = false;
+            let (mut said_something, before) = (false, reply.len());
+            while let Some(d) = stream.next_delta() {
+                let d = match d {
+                    Ok(d) => d,
+                    Err(e) => {
+                        failed = Some(e.to_string());
+                        break;
+                    }
+                };
+                finished |= d.finish_reason.is_some();
+                if let Some(t) = d.timings {
+                    tps = t["predicted_per_second"].as_f64().unwrap_or(tps);
+                }
+                let mut text = d.content;
+                if !said_something {
+                    text = text.trim_start().to_string();
+                    // What it said before a lookup stays, as a paragraph of its own.
+                    if !text.is_empty() && !reply.is_empty() {
+                        text.insert_str(0, "\n\n");
+                    }
+                }
+                if text.is_empty() {
+                    continue;
+                }
+                said_something = true;
+                reply.push_str(&text);
+                // Without a draft (a full disk, say) the reply still works; it's only less safe.
+                // A private chat has none: it must never be on disk.
+                if let Some(f) = draft.as_mut() {
+                    let _ = f.add(&text);
+                } else if let ChatId::Saved(id) = chat {
+                    let head = draft::Head {
+                        chat_id: *id,
+                        user_message_id: user_message_id.unwrap_or_default(),
+                        model: model_name.clone(),
+                        used: used.clone(),
+                    };
+                    draft = Draft::start(&runtime, &head).ok();
+                    if let Some(f) = draft.as_mut() {
+                        let _ = f.add(&reply);
+                    }
+                }
+                if !client_gone && send(out, "token", json!({ "text": text })).is_err() {
+                    // The app went away mid-reply: stop writing, keep what was written.
+                    client_gone = true;
+                    stream.canceller().cancel();
+                }
+            }
+            let calls = stream.tool_calls();
+            let Some(id) = looks_up_for.filter(|_| {
+                failed.is_none() && finished && !calls.is_empty() && !offered.is_null()
+            }) else {
+                break;
+            };
+            finished = false; // until the answer is
+            prompt
+                .turn
+                .push(recall::as_message(&reply[before..], calls));
+            for (n, call) in calls.iter().enumerate() {
+                client_gone |= send(out, "looking", json!({ "tool": call.name })).is_err();
+                let text = if lookups < recall::MAX_LOOKUPS {
+                    recall::look_up(&lock(&self.archive), call, id, now_ms(), &mut used)
+                } else {
+                    recall::ENOUGH.into()
+                };
+                lookups += 1;
+                prompt.turn.push(recall::result_message(call, n, text));
+            }
+            if client_gone {
+                break;
+            }
+            // The next text starts the draft anew, with what has been looked up by then.
+            draft = None;
+        }
+        // Stopped just as the engine was asked again: that isn't a failure.
+        if lock(&self.reply).as_ref().is_some_and(|r| r.stop_requested) && !finished {
+            failed = None;
         }
         let stopped = !finished;
         let mut message_id = None;
         if !reply.is_empty() {
-            let kept = self.keep_reply(chat, reply, model_name, stopped);
+            let kept = self.keep_reply(chat, reply, model_name, &used, stopped);
             drop(draft);
             let gone = matches!(kept, Err((404, _)));
             match kept {

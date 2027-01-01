@@ -43,7 +43,7 @@ fn main() {
         None,
         std::env::var_os("FRAZY_MODEL").map(PathBuf::from),
     );
-    let (mut ctx, mut max_tokens) = (4096u32, 1024u32);
+    let (mut ctx, mut max_tokens) = (8192u32, 1024u32);
     let (mut for_window, mut login_item) = (false, false);
     while let Some(a) = args.next() {
         let mut value = || args.next().unwrap_or_else(|| usage());

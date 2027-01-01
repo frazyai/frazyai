@@ -47,6 +47,16 @@ last window closes (also with `keep_running` on), and when the hub stops or cras
 browser window: `llama-server` can keep the last chats it read in its own memory until it unloads, and the system can
 move any program's memory to its swap file.
 
+**Looking things up** (`src/recall.rs`): in a saved chat the model gets two of ChatRecall's tools, search and opening one
+chat, and the hub runs them, at most three for a reply. The chat being written in is left out, and so are replies that
+looked something up themselves (they only repeat other chats). A reply's metadata keeps the tools' names (`tools_used`)
+and the chats that came up (`frazy.opened`, `frazy.found`), never what they said. The app hears a `looking` event for
+each lookup. A private chat looks nothing up.
+
+**Long chats** (`src/room.rs`): the context is 8,192 tokens (`--ctx`), with 1,024 kept for the reply (`--max-tokens`). When
+a chat has outgrown it, the model no longer gets the oldest messages; the saved chat stays whole. The cut then stays where
+it is for a few messages, because the engine has to read everything again when the beginning changes.
+
 **Renaming** is for Frazy's own chats; an imported one keeps its name, which the next import would bring back. A renamed
 chat keeps its place in the list. ChatRecall's marker works here too: a title that starts with 🕶 or contains
 `[incognito]` keeps a saved chat out of recall.
