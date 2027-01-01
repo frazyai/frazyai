@@ -6,4 +6,5 @@ export const icons = {
   list: "M3 5h14M3 10h14M3 15h14",
   more: "M4.5 10h.01M10 10h.01M15.5 10h.01",
   send: "M10 16V4M5 9l5-5 5 5",
+  back: "M16 10H4M9 5l-5 5 5 5",
 };

@@ -100,6 +100,32 @@ pub fn metadata(used: &Used, stopped: bool) -> Json {
     Json::Object(all)
 }
 
+/// The chats, other than this one, with replies that used it, most recent first. A reply used the chats it opened; if it
+/// opened none, it can only have answered from what its search showed it.
+pub fn used_in(
+    a: &Archive,
+    id: i64,
+    source_id: &str,
+) -> chatrecall_core::database::Result<Vec<Value>> {
+    let mut chats = a.prepare(
+        "SELECT c.id, c.title, COUNT(DISTINCT m.id) \
+         FROM conversations c JOIN messages m ON m.conversation_id = c.id, \
+           json_each(m.metadata, CASE WHEN json_array_length(m.metadata, '$.frazy.opened') > 0 \
+             THEN '$.frazy.opened' ELSE '$.frazy.found' END) used \
+         WHERE c.source = ?1 AND c.id <> ?2 AND m.superseded_at IS NULL \
+           AND json_extract(used.value, '$.id') = ?2 AND json_extract(used.value, '$.source_id') = ?3 \
+         GROUP BY c.id ORDER BY c.updated_at DESC, c.id DESC",
+    )?;
+    let rows = chats.query_map((crate::hub::SOURCE, id, source_id), |r| {
+        Ok(json!({
+            "id": r.get::<_, i64>(0)?,
+            "title": r.get::<_, Option<String>>(1)?,
+            "replies": r.get::<_, i64>(2)?,
+        }))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// The answer to a call beyond [`MAX_LOOKUPS`].
 pub const ENOUGH: &str = "Not looked up: that was enough. Answer with what you have found.";
 

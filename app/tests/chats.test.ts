@@ -13,7 +13,7 @@ const vite = await createServer({
   logLevel: "error",
 });
 after(() => vite.close());
-const { Chats, byDay } = (await vite.ssrLoadModule("/src/chats.svelte.ts")) as typeof import("../src/chats.svelte.ts");
+const { Chats, byDay, usedNote } = (await vite.ssrLoadModule("/src/chats.svelte.ts")) as typeof import("../src/chats.svelte.ts");
 
 /** Lets a test hold a reply back and send it piece by piece. */
 function standIn() {
@@ -59,6 +59,8 @@ function standIn() {
       kept.set(id, { chat, messages: [] });
       return { ...chat };
     },
+    used: [] as { id: number; title: string | null; replies: number }[],
+    usedIn: async (_: number) => hub.used,
     renameChat: async (id: ChatId, title: string) => {
       calls.push(`rename ${title}`);
       kept.get(id)!.chat.title = title;
@@ -89,6 +91,7 @@ function standIn() {
       reply!.text += text;
       reply!.on({ event: "token", data: { text } });
     },
+    look: () => reply!.on({ event: "looking", data: { tool: "recall_search" } }),
     finish: () => finish(false),
     /** The hub dies: private chats and all. */
     crash() {
@@ -239,6 +242,83 @@ test("renaming", async () => {
   await chats.rename(id, "  ");
   assert.deepEqual(s.calls, ["rename Soup"], "nothing new, nothing asked");
   assert.equal(chats.open?.title, "Soup");
+});
+
+test("looking shows until there is text again", async () => {
+  const { s, chats } = await open();
+  chats.draft = "Which fence did I pick?";
+  const sent = chats.send();
+  await rest();
+  assert.equal(chats.writing?.looking, false);
+  s.look();
+  assert.equal(chats.writing?.looking, true);
+  s.write("The willow one.");
+  assert.equal(chats.writing?.looking, false);
+  s.finish();
+  await sent;
+});
+
+test("a reply names the chats it used, and links lead there and back", async () => {
+  const { s, chats } = await open();
+  const made = async (title: string, source = "frazy") => {
+    const id = (await s.hub.createChat(false)).id as number;
+    Object.assign(s.kept.get(id)!.chat, { title, source, source_id: `s${id}` });
+    return { id, source_id: `s${id}` };
+  };
+  const [read, found, reused, mine, jan] = [
+    await made("Garden"),
+    await made("Shed", "jan"),
+    await made("Another chat"),
+    await made("Fence"),
+    await made("From Jan", "jan"),
+  ];
+  const answer = (id: number, metadata: Message["metadata"]) => {
+    s.say(id, "assistant", "The willow one.");
+    s.kept.get(id)!.messages.at(-1)!.metadata = metadata;
+  };
+  const tools_used = ["recall_search"];
+  answer(mine.id, { tools_used, frazy: { opened: [read, { id: reused.id, source_id: "deleted" }], found: [found] } });
+  answer(mine.id, { tools_used });
+  answer(mine.id, {});
+  answer(jan.id, { tools_used });
+  await chats.onConnection({ state: "connected", version: "1" });
+  await chats.show(mine.id);
+  const used = chats.messages.map((m) => chats.lookedUp(m));
+  assert.deepEqual([used[0]!.read.map((c) => c.title), used[0]!.found.map((c) => c.title)], [["Garden"], ["Shed"]]);
+  assert.equal(used[0]!.gone, 1, "an ID that another chat has now is no link");
+  assert.deepEqual(used[1], { read: [], found: [], gone: 0 });
+  assert.equal(used[2], null);
+
+  assert.equal(chats.cameFrom, null);
+  await chats.follow(read.id);
+  await chats.follow(found.id);
+  assert.equal(chats.cameFrom?.title, "Garden");
+  await chats.back();
+  assert.equal(chats.open?.title, "Garden");
+  await chats.back();
+  assert.deepEqual([chats.open?.title, chats.cameFrom], ["Fence", null]);
+
+  await chats.follow(read.id);
+  await chats.remove(mine.id);
+  assert.equal(chats.cameFrom, null, "no way back to a deleted chat");
+  await chats.show(jan.id);
+  assert.equal(chats.lookedUp(chats.messages[0]!), null, "an imported chat names none");
+});
+
+test("before deleting, the replies that used the chat are named", async () => {
+  const { s, chats } = await open();
+  assert.equal(await chats.beforeRemoving(1), null);
+  s.hub.used = [{ id: 2, title: "Fence", replies: 1 }];
+  assert.equal(
+    await chats.beforeRemoving(1),
+    "Frazy looked in it for a reply in “Fence”. What that reply says about it stays.",
+  );
+  s.hub.usedIn = async () => Promise.reject("lost");
+  assert.match((await chats.beforeRemoving(1))!, /couldn’t check/);
+  const chat = (title: string | null, replies = 1) => ({ title, replies });
+  assert.match(usedNote([chat("Fence", 2)])!, /for replies in “Fence”\. What those replies say/);
+  assert.match(usedNote([chat("A"), chat(null)])!, /in “A” and “New chat”\./);
+  assert.match(usedNote(["A", "B", "C", "D"].map((t) => chat(t)))!, /in “A”, “B”, “C” and 1 more chat\./);
 });
 
 test("without a model nothing can be sent", async () => {

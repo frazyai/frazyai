@@ -47,6 +47,12 @@ pub async fn chat(hub: State<'_, Hub>, id: ChatId) -> Result<Value, String> {
     .await
 }
 
+/// The other chats with replies that used this saved one.
+#[tauri::command]
+pub async fn used_in(hub: State<'_, Hub>, id: i64) -> Result<Value, String> {
+    ask(hub, move |c| c.used(id)).await
+}
+
 #[tauri::command]
 pub async fn create_chat(hub: State<'_, Hub>, private: bool) -> Result<Value, String> {
     ask(hub, move |c| {

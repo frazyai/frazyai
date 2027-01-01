@@ -4,6 +4,7 @@
   import Icon from "./Icon.svelte";
   import Peak from "./Peak.svelte";
   import Reply from "./Reply.svelte";
+  import Sources from "./Sources.svelte";
   import { appName, isOurs, isPrivate, titleOf, type Chats } from "./chats.svelte";
 
   let { chats, onlist }: { chats: Chats; onlist: () => void } = $props();
@@ -19,6 +20,7 @@
   const elsewhere = $derived(
     chats.writing && !writing ? [...chats.private, ...chats.saved].find((c) => c.id === chats.writing!.id) : null,
   );
+  const backTo = $derived(chats.cameFrom && `Back to “${titleOf(chats.cameFrom)}”`);
   const noModel = $derived(chats.model.state === "none");
 
   let talk = $state<HTMLElement>();
@@ -32,7 +34,7 @@
   });
 
   $effect(() => {
-    void [messages, writing?.text, writing?.asked, chats.problem];
+    void [messages, writing?.text, writing?.looking, writing?.asked, chats.problem];
     if (writing?.text === "") following = true;
     if (following && talk) talk.scrollTop = talk.scrollHeight;
   });
@@ -67,6 +69,9 @@
         }}>Close chat</button
       >
     {:else if chat}
+      {#if chats.cameFrom}
+        <button class="back" aria-label={backTo} title={backTo} onclick={() => chats.back()}><Icon name="back" /></button>
+      {/if}
       <h1 title={titleOf(chat)}>{titleOf(chat)}</h1>
     {/if}
   </header>
@@ -78,7 +83,7 @@
         <p>The model is the part that thinks. It runs on this computer. Choosing one here is coming soon.</p>
       {:else if hidden}
         <h1>Just between us.</h1>
-        <p>Frazy won’t save or remember this chat.</p>
+        <p>Frazy won’t save this chat, or look in your other ones.</p>
       {:else}
         <h1>Where shall we start?</h1>
         <p>Your chats stay on this computer.</p>
@@ -98,6 +103,7 @@
             <div>
               <Reply text={message.content} />
               {#if message.metadata?.frazy?.stopped}<p class="note">This reply was stopped.</p>{/if}
+              <Sources {chats} {message} />
             </div>
           {/if}
         {/each}
@@ -105,7 +111,11 @@
           {#if !messages.some((m) => m.id === writing.askedId)}<p class="mine">{writing.asked}</p>{/if}
           <div>
             {#if writing.text}<Reply text={writing.text} writing />{/if}
-            <span class="wait" role="img" aria-label="Frazy is writing"></span>
+            {#if writing.looking}
+              <p class="looking"><span class="wait"></span>Looking through your chats…</p>
+            {:else}
+              <span class="wait" role="img" aria-label="Frazy is writing"></span>
+            {/if}
           </div>
         {/if}
       </div>
@@ -214,14 +224,24 @@
     font-size: 14px;
     font-weight: 600;
   }
-  .list {
-    display: none;
+  .list,
+  .back {
+    display: grid;
     flex: none;
     width: 40px;
     height: 40px;
     margin-left: -8px;
     place-items: center;
     border-radius: 8px;
+  }
+  .list {
+    display: none;
+  }
+  .back {
+    margin-right: -4px;
+  }
+  .back:hover {
+    background: var(--pick);
   }
 
   .hello {
@@ -284,6 +304,19 @@
     border-radius: 50%;
     background: var(--ink);
     animation: breathe 0.7s ease-in-out infinite alternate;
+  }
+  .looking {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: var(--soft);
+  }
+  .looking:not(:first-child) {
+    margin-top: 12px;
+  }
+  .looking .wait {
+    flex: none;
+    margin: 0;
   }
   @keyframes breathe {
     to {

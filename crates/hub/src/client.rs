@@ -140,6 +140,11 @@ impl Client {
         self.json("GET", &format!("/v1/chats/{id}"), None)
     }
 
+    /// The other chats with replies that used this one.
+    pub fn used(&self, id: i64) -> Result<Value> {
+        self.json("GET", &format!("/v1/chats/{id}/used"), None)
+    }
+
     /// Give a chat of Frazy's own a new title; returns the chat.
     pub fn rename(&self, id: i64, title: &str) -> Result<Value> {
         let body = json!({ "title": title });

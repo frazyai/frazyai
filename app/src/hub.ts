@@ -39,21 +39,32 @@ export type Chat = {
   title: string | null;
   /** The app it comes from; private chats have none. */
   source?: string;
+  /** Never given to another chat, unlike `id` once the chat is deleted. */
+  source_id?: string;
   private?: true;
   created_at: number | null;
   updated_at: number | null;
 };
 
+/** A chat that came up while a reply was written. */
+export type ChatRef = { id: number; source_id: string };
+
 export type Message = {
   id: number;
   role: string;
   content: string;
-  metadata: { frazy?: { stopped?: boolean } };
+  metadata: {
+    tools_used?: string[];
+    /** `opened`: the chats the model read. `found`: the others that its search showed it. */
+    frazy?: { stopped?: boolean; opened?: ChatRef[]; found?: ChatRef[] };
+  };
 };
 
 export type ReplyEvent =
   | { event: "start"; data: { user_message_id: number } }
   | { event: "token"; data: { text: string } }
+  /** The model looks something up in the other chats. Text, or the end, comes after it. */
+  | { event: "looking"; data: { tool: string } }
   | { event: "done"; data: { stopped: boolean } }
   | { event: "error"; data: { message: string } };
 
@@ -67,6 +78,10 @@ export async function listChats(): Promise<{ saved: Chat[]; private: Chat[] }> {
 }
 
 export const getChat = (id: ChatId) => invoke<{ conversation: Chat; messages: Message[] }>("chat", { id });
+
+/** The other chats with replies that used this saved one. */
+export const usedIn = async (id: number) =>
+  (await invoke<{ chats: { id: number; title: string | null; replies: number }[] }>("used_in", { id })).chats;
 
 export const createChat = (isPrivate: boolean) => invoke<Chat>("create_chat", { private: isPrivate });
 

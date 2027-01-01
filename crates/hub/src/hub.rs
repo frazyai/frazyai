@@ -12,6 +12,7 @@
 //! | `GET /v1/chats/{id}` | the chat and its messages |
 //! | `PATCH /v1/chats/{id}` `{"title"}` | renames a chat of Frazy's own; answers with the chat. It keeps its place in the list |
 //! | `DELETE /v1/chats/{id}` | deletes it for good (the core's erase) |
+//! | `GET /v1/chats/{id}/used` | `{"chats": [{"id", "title", "replies"}]}`: the other chats with replies that used this one ([`recall::used_in`]), so that the app can say so before it deletes it |
 //! | `POST /v1/chats/{id}/reply` `{"content"}` | saves the message, then streams the model's reply as events: `start`, `token` (`{"text"}`), `looking` (`{"tool"}`: the model looks something up in the user's other chats, see [`crate::recall`]), then `done` (`{"stopped", "message_id", "tokens_per_second"}`) or `error` |
 //! | `GET /v1/private` | the open private chats ([`crate::private`]), like `GET /v1/chats` |
 //! | `POST /v1/private` | a new private chat; its ID is text |
@@ -721,6 +722,7 @@ impl Hub {
                 ok(self.rename(id(n)?, title)?)
             }
             ("DELETE", ["", "v1", "chats", n]) => ok(self.delete(id(n)?)?),
+            ("GET", ["", "v1", "chats", n, "used"]) => ok(self.used(id(n)?)?),
             ("POST", ["", "v1", "chats", n, "reply"]) => {
                 self.reply(conn, id(n)?, &content()?)?;
                 Ok(None)
@@ -767,7 +769,12 @@ impl Hub {
                 | ["", "v1", "engine", "start"]
                 | ["", "v1", "window" | "settings" | "engine"],
             )
-            | (_, ["", "v1", "chats"] | ["", "v1", "chats", _] | ["", "v1", "chats", _, "reply"])
+            | (
+                _,
+                ["", "v1", "chats"]
+                | ["", "v1", "chats", _]
+                | ["", "v1", "chats", _, "reply" | "used"],
+            )
             | (
                 _,
                 ["", "v1", "private"]
@@ -831,6 +838,13 @@ impl Hub {
             "conversation": serde_json::to_value(conv).map_err(internal)?,
             "messages": serde_json::to_value(messages).map_err(internal)?,
         }))
+    }
+
+    fn used(&self, id: i64) -> Result<Value, Fail> {
+        let a = lock(&self.archive);
+        let chat = self.find(&a, id)?;
+        let chats = recall::used_in(&a, id, &chat.source_id).map_err(internal)?;
+        Ok(json!({ "chats": chats }))
     }
 
     fn rename(&self, id: i64, title: String) -> Result<Value, Fail> {
